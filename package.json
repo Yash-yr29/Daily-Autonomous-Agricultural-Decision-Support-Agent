@@ -1,0 +1,36 @@
+{
+  "name": "daily-autonomous-agricultural-decision-support-agent",
+  "version": "1.0.0",
+  "description": "Farmer Morning Advisor built with the Eve Agent Framework",
+  "main": "index.js",
+  "scripts": {
+    "dev": "eve dev",
+    "build": "eve build",
+    "info": "eve info",
+    "eval": "eve eval",
+    "eval:stubbed": "eve eval --tag stubbed --strict",
+    "eval:live": "eve eval --tag live --strict",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/**/*.test.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@ai-sdk/google": "^4.0.138",
+    "@ai-sdk/openai-compatible": "^3.0.104",
+    "@vercel/connect": "2.9.2",
+    "ai": "^7.0.172",
+    "eve": "^1.11.0",
+    "zod": "4.6.7"
+  },
+  "engines": {
+    "node": "26.x"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "just-bash": "^3.6.4",
+    "typescript": "^7.0.2"
+  }
+}

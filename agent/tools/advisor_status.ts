@@ -1,0 +1,60 @@
+import { defineTool } from "eve/tools";
+import { z } from "zod";
+import { ACTIVE_MODEL_ID, MODEL_CONTEXT_WINDOW_TOKENS } from "../lib/model";
+
+const inputSchema = z.object({
+  includeDataSources: z
+    .boolean()
+    .optional()
+    .describe("Whether to include connected/unconnected data source status."),
+});
+
+const outputSchema = z.object({
+  advisor: z.string(),
+  status: z.enum(["ready", "error"]),
+  model: z.string(),
+  contextWindowTokens: z.number(),
+  dataSources: z
+    .object({
+      weather: z.string(),
+      markets: z.string(),
+      soilSensors: z.string(),
+    })
+    .optional(),
+  error: z.string().optional(),
+});
+
+export default defineTool({
+  description:
+    "Check the Farmer Morning Advisor runtime status, active local model, and which live agricultural data sources are connected.",
+  inputSchema,
+  outputSchema,
+  async execute({ includeDataSources = true }) {
+    try {
+      return {
+        advisor: "Farmer Morning Advisor",
+        status: "ready" as const,
+        model: ACTIVE_MODEL_ID,
+        contextWindowTokens: MODEL_CONTEXT_WINDOW_TOKENS,
+        ...(includeDataSources
+          ? {
+              dataSources: {
+                weather: "open-meteo_configured (reachability_unverified)",
+                markets: "not_connected",
+                soilSensors: "not_connected",
+              },
+            }
+          : {}),
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        advisor: "Farmer Morning Advisor",
+        status: "error" as const,
+        model: ACTIVE_MODEL_ID,
+        contextWindowTokens: MODEL_CONTEXT_WINDOW_TOKENS,
+        error: message,
+      };
+    }
+  },
+});
