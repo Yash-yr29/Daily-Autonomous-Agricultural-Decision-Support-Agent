@@ -13,6 +13,7 @@ import {
 import {
   EveClientError,
   HttpEveSessionClient,
+  normalizeIdempotencyKey,
   sanitizeErrorText,
 } from '../agent/lib/whatsapp/eve-client.ts';
 import type { EveSessionClient, EveTurnResult } from '../agent/lib/whatsapp/types.ts';
@@ -518,5 +519,389 @@ describe('WhatsApp Bridge & Eve HTTP Client (M4.1)', () => {
     await dedupStore.add('id3', 300);
     assert.equal(await dedupStore.size(), 2);
     assert.equal(await dedupStore.has('id1', 300), false);
+  });
+
+  it('15. incomplete EOF throws INCOMPLETE_STREAM instead of returning empty handled text', async () => {
+    const eofFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/eve/v1/session/s-eof') && init?.method === 'POST') {
+        return Response.json({ ok: true, sessionId: 's-eof', deliveryId: 'del-eof' }, { status: 202 });
+      }
+      return new Response(
+        ndjsonStream([
+          { $eve: 'heartbeat' },
+          { at: '2026-12-12T10:00:00Z', facts: [{ type: 'delivery.consumed', data: { deliveryId: 'del-eof', turnId: 't-1' } }] },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/x-ndjson' } }
+      );
+    };
+
+    const client = new HttpEveSessionClient({ fetchImpl: eofFetch });
+    await assert.rejects(
+      () => client.sendMessageAndWait({ sessionId: 's-eof', message: 'Hi' }),
+      (err: unknown) => err instanceof EveClientError && err.code === 'INCOMPLETE_STREAM' && err.retryable
+    );
+  });
+
+  it('16. reconnects on stream.lease-ended using incremental cursor and fails if still unsettled', async () => {
+    let streamCalls = 0;
+    const seenUrls: string[] = [];
+    const leaseFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/eve/v1/session/s-lease') && init?.method === 'POST') {
+        return Response.json({ ok: true, sessionId: 's-lease', deliveryId: 'del-lease' }, { status: 202 });
+      }
+      streamCalls += 1;
+      seenUrls.push(url);
+      if (streamCalls === 1) {
+        return new Response(
+          ndjsonStream([
+            {
+              at: '2026-12-12T10:00:00Z',
+              facts: [{ type: 'delivery.consumed', data: { deliveryId: 'del-lease', turnId: 't-1' } }],
+            },
+            { $eve: 'stream.lease-ended' },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        ndjsonStream([
+          {
+            at: '2026-12-12T10:00:05Z',
+            facts: [
+              { type: 'content.completed', data: { partId: 'p-1', kind: 'text', value: 'Recovered after lease.' } },
+              { type: 'turn.settled', data: { turnId: 't-1', outcome: 'handled', reply: ['p-1'] } },
+              { type: 'delivery.settled', data: { deliveryId: 'del-lease', turnId: 't-1', outcome: 'handled' } },
+            ],
+          },
+        ]),
+        { status: 200 }
+      );
+    };
+
+    const client = new HttpEveSessionClient({ fetchImpl: leaseFetch });
+    const res = await client.sendMessageAndWait({ sessionId: 's-lease', message: 'Hello' });
+    assert.equal(res.status, 'handled');
+    assert.equal(res.replyText, 'Recovered after lease.');
+    assert.equal(streamCalls, 2);
+    assert.ok(seenUrls[1]!.endsWith('?startIndex=1'));
+
+    // Exhausted lease reconnects without settling throws INCOMPLETE_STREAM
+    const alwaysLeaseFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/eve/v1/session/s-lease2') && init?.method === 'POST') {
+        return Response.json({ ok: true, sessionId: 's-lease2', deliveryId: 'del-2' }, { status: 202 });
+      }
+      return new Response(ndjsonStream([{ $eve: 'stream.lease-ended' }]), { status: 200 });
+    };
+    const client2 = new HttpEveSessionClient({ fetchImpl: alwaysLeaseFetch });
+    await assert.rejects(
+      () => client2.sendMessageAndWait({ sessionId: 's-lease2', message: 'Hello' }),
+      (err: unknown) => err instanceof EveClientError && err.code === 'INCOMPLETE_STREAM'
+    );
+  });
+
+  it('17. handles failed and refused Eve outcomes explicitly', async () => {
+    const failedFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (init?.method === 'POST') {
+        return Response.json({ ok: true, sessionId: 's-fail', deliveryId: 'del-fail' }, { status: 202 });
+      }
+      return new Response(
+        ndjsonStream([
+          {
+            at: '2026-12-12T10:00:00Z',
+            facts: [
+              {
+                type: 'turn.settled',
+                data: {
+                  turnId: 't-fail',
+                  outcome: 'failed',
+                  error: { code: 'MODEL_ERROR', message: 'Upstream failed at https://openrouter.ai with sk-or-abc' },
+                },
+              },
+              { type: 'delivery.settled', data: { deliveryId: 'del-fail', turnId: 't-fail', outcome: 'failed' } },
+            ],
+          },
+        ]),
+        { status: 200 }
+      );
+    };
+
+    const clientFail = new HttpEveSessionClient({ fetchImpl: failedFetch });
+    const failRes = await clientFail.sendMessageAndWait({ sessionId: 's-fail', message: 'Hi' });
+    assert.equal(failRes.status, 'failed');
+    assert.equal(failRes.errorCode, 'MODEL_ERROR');
+    assert.ok(failRes.errorMessage && !failRes.errorMessage.includes('sk-or-abc'));
+
+    const refusedFetch: typeof fetch = async (input, init) => {
+      if (init?.method === 'POST') {
+        return Response.json({ ok: true, sessionId: 's-ref', deliveryId: 'del-ref' }, { status: 202 });
+      }
+      return new Response(
+        ndjsonStream([
+          {
+            at: '2026-12-12T10:00:00Z',
+            facts: [
+              { type: 'delivery.settled', data: { deliveryId: 'del-ref', outcome: 'refused', reason: 'Duplicate delivery' } },
+            ],
+          },
+        ]),
+        { status: 200 }
+      );
+    };
+
+    const clientRef = new HttpEveSessionClient({ fetchImpl: refusedFetch });
+    const refRes = await clientRef.sendMessageAndWait({ sessionId: 's-ref', message: 'Hi' });
+    assert.equal(refRes.status, 'refused');
+    assert.equal(refRes.errorCode, 'DELIVERY_REFUSED');
+  });
+
+  it('18. ignores malformed NDJSON lines and processes subsequent valid records', async () => {
+    const encoder = new TextEncoder();
+    const mixedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{broken-json\n'));
+        controller.enqueue(
+          encoder.encode(
+            JSON.stringify({
+              at: '2026-12-12T10:00:00Z',
+              facts: [
+                { type: 'content.completed', data: { partId: 'p1', kind: 'text', value: 'Valid reply.' } },
+                { type: 'turn.settled', data: { turnId: 't1', outcome: 'handled', reply: ['p1'] } },
+                { type: 'delivery.settled', data: { deliveryId: 'd1', turnId: 't1', outcome: 'handled' } },
+              ],
+            }) + '\n'
+          )
+        );
+        controller.close();
+      },
+    });
+
+    const mockFetch: typeof fetch = async (_input, init) => {
+      if (init?.method === 'POST') {
+        return Response.json({ ok: true, sessionId: 's-mix', deliveryId: 'd1' }, { status: 202 });
+      }
+      return new Response(mixedStream, { status: 200 });
+    };
+
+    const client = new HttpEveSessionClient({ fetchImpl: mockFetch });
+    const res = await client.sendMessageAndWait({ sessionId: 's-mix', message: 'Hi' });
+    assert.equal(res.status, 'handled');
+    assert.equal(res.replyText, 'Valid reply.');
+  });
+
+  it('19. normalizes oversized idempotency keys deterministically within 256 chars', () => {
+    const shortKey = 'wamid.short.123';
+    assert.equal(normalizeIdempotencyKey(shortKey), shortKey);
+
+    const longA = 'a'.repeat(300) + '-1';
+    const longB = 'a'.repeat(300) + '-2';
+    const normA1 = normalizeIdempotencyKey(longA);
+    const normA2 = normalizeIdempotencyKey(longA);
+    const normB = normalizeIdempotencyKey(longB);
+
+    assert.ok(normA1 && normA1.length <= 256);
+    assert.equal(normA1, normA2);
+    assert.notEqual(normA1, normB);
+    assert.ok(normA1!.startsWith('sha256:'));
+  });
+
+  it('20. hard-splits unbroken messages exceeding 4096 characters', () => {
+    const unbroken = 'X'.repeat(9_000);
+    const chunks = chunkWhatsAppMessage(unbroken, 4096);
+    assert.equal(chunks.length, 3);
+    assert.equal(chunks[0]!.length, 4096);
+    assert.equal(chunks[1]!.length, 4096);
+    assert.equal(chunks[2]!.length, 9000 - 8192);
+    assert.equal(chunks.join(''), unbroken);
+  });
+
+  it('21. recovers per-sender sequential queue after a turn rejection', async () => {
+    let callCount = 0;
+    const mock = createMockEveClient({
+      async onSend({ sessionId, message }) {
+        callCount += 1;
+        if (callCount === 1) {
+          throw new EveClientError('TIMEOUT', 'Simulated timeout', undefined, true);
+        }
+        return { sessionId, replyText: `Recovered: ${message}`, status: 'handled' };
+      },
+    });
+    const bridge = new WhatsAppBridge({ eveClient: mock.client });
+
+    const [first, second] = await Promise.all([
+      bridge.handleInboundMessage({
+        messageId: 'q-1',
+        senderId: '919876543210',
+        kind: 'text',
+        text: 'First',
+      }),
+      bridge.handleInboundMessage({
+        messageId: 'q-2',
+        senderId: '919876543210',
+        kind: 'text',
+        text: 'Second',
+      }),
+    ]);
+
+    assert.equal(first.status, 'error');
+    assert.equal(second.status, 'replied');
+    assert.equal(second.outboundMessages[0], 'Recovered: Second');
+  });
+
+  it('22. suppresses concurrent duplicate deliveries of the same messageId', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const mock = createMockEveClient({
+      async onSend({ sessionId, message }) {
+        await gate;
+        return { sessionId, replyText: `Processed: ${message}`, status: 'handled' };
+      },
+    });
+    const bridge = new WhatsAppBridge({ eveClient: mock.client });
+
+    const p1 = bridge.handleInboundMessage({
+      messageId: 'dup-concurrent-1',
+      senderId: '919876543210',
+      kind: 'text',
+      text: 'Hello',
+    });
+    const p2 = bridge.handleInboundMessage({
+      messageId: 'dup-concurrent-1',
+      senderId: '919876543210',
+      kind: 'text',
+      text: 'Hello',
+    });
+
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.status, 'replied');
+    assert.equal(r2.status, 'duplicate_ignored');
+    assert.equal(mock.sentMessages.length, 1);
+  });
+
+  it('23. allows retry after transient Eve failure and blocks retry after terminal success', async () => {
+    let attempt = 0;
+    const mock = createMockEveClient({
+      async onSend({ sessionId, message }) {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new EveClientError('NETWORK_ERROR', 'Temporary outage', undefined, true);
+        }
+        return { sessionId, replyText: `OK: ${message}`, status: 'handled' };
+      },
+    });
+    const bridge = new WhatsAppBridge({ eveClient: mock.client });
+
+    const first = await bridge.handleInboundMessage({
+      messageId: 'retry-1',
+      senderId: '919876543210',
+      kind: 'text',
+      text: 'Wheat price?',
+    });
+    assert.equal(first.status, 'error');
+
+    const retried = await bridge.handleInboundMessage({
+      messageId: 'retry-1',
+      senderId: '919876543210',
+      kind: 'text',
+      text: 'Wheat price?',
+    });
+    assert.equal(retried.status, 'replied');
+    assert.equal(retried.outboundMessages[0], 'OK: Wheat price?');
+
+    const duplicateAfterSuccess = await bridge.handleInboundMessage({
+      messageId: 'retry-1',
+      senderId: '919876543210',
+      kind: 'text',
+      text: 'Wheat price?',
+    });
+    assert.equal(duplicateAfterSuccess.status, 'duplicate_ignored');
+    assert.equal(mock.sentMessages.length, 2);
+  });
+
+  it('24. evicts expired and excess rate-limit sender buckets to keep memory bounded', async () => {
+    let currentNow = 1_000;
+    const mock = createMockEveClient();
+    const bridge = new WhatsAppBridge({
+      eveClient: mock.client,
+      maxSessions: 2,
+      rateLimitMaxMessages: 5,
+      rateLimitWindowMs: 1_000,
+      now: () => currentNow,
+    });
+
+    await bridge.handleInboundMessage({ messageId: 'rl-1', senderId: '919000000001', kind: 'text', text: 'Hi' });
+    await bridge.handleInboundMessage({ messageId: 'rl-2', senderId: '919000000002', kind: 'text', text: 'Hi' });
+    assert.equal(bridge.getRateLimitBucketCount(), 2);
+
+    // Advance past rateLimitWindowMs so old buckets expire when a 3rd sender arrives
+    currentNow += 2_000;
+    await bridge.handleInboundMessage({ messageId: 'rl-3', senderId: '919000000003', kind: 'text', text: 'Hi' });
+    assert.equal(bridge.getRateLimitBucketCount(), 1);
+  });
+
+  it('25. tracks incremental stream cursor across turns so turn 2 starts after turn 1', async () => {
+    const streamUrls: string[] = [];
+    let turn = 0;
+
+    const cursorFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (init?.method === 'POST') {
+        turn += 1;
+        return Response.json(
+          { ok: true, sessionId: 's-cur', deliveryId: `del-${turn}` },
+          { status: 202 }
+        );
+      }
+      streamUrls.push(url);
+      if (turn === 1) {
+        return new Response(
+          ndjsonStream([
+            { $eve: 'position', next: 2 },
+            {
+              at: '2026-12-12T10:00:00Z',
+              facts: [{ type: 'content.completed', data: { partId: 'p1', kind: 'text', value: 'Turn 1' } }],
+            },
+            {
+              at: '2026-12-12T10:00:01Z',
+              facts: [
+                { type: 'turn.settled', data: { turnId: 't1', outcome: 'handled', reply: ['p1'] } },
+                { type: 'delivery.settled', data: { deliveryId: 'del-1', turnId: 't1', outcome: 'handled' } },
+              ],
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        ndjsonStream([
+          {
+            at: '2026-12-12T10:01:00Z',
+            facts: [
+              { type: 'content.completed', data: { partId: 'p2', kind: 'text', value: 'Turn 2' } },
+              { type: 'turn.settled', data: { turnId: 't2', outcome: 'handled', reply: ['p2'] } },
+              { type: 'delivery.settled', data: { deliveryId: 'del-2', turnId: 't2', outcome: 'handled' } },
+            ],
+          },
+        ]),
+        { status: 200 }
+      );
+    };
+
+    const client = new HttpEveSessionClient({ fetchImpl: cursorFetch });
+    const r1 = await client.sendMessageAndWait({ sessionId: 's-cur', message: 'One' });
+    const r2 = await client.sendMessageAndWait({ sessionId: 's-cur', message: 'Two' });
+
+    assert.equal(r1.replyText, 'Turn 1');
+    assert.equal(r2.replyText, 'Turn 2');
+    assert.ok(!streamUrls[0]!.includes('startIndex='));
+    assert.ok(streamUrls[1]!.endsWith('?startIndex=4'));
+    assert.equal(client.getSessionCursor('s-cur'), 5);
   });
 });

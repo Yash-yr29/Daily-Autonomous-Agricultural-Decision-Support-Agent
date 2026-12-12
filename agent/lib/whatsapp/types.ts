@@ -74,6 +74,29 @@ export interface EveTurnResult {
   errorMessage?: string;
 }
 
+export interface WhatsAppLogEvent {
+  stage:
+    | 'inbound_accepted'
+    | 'session_mapped'
+    | 'eve_session_created'
+    | 'eve_turn_submitted'
+    | 'eve_stream_completed'
+    | 'eve_stream_failed'
+    | 'response_extracted'
+    | 'outbound_sent'
+    | 'outbound_failed'
+    | 'bridge_error';
+  correlationId: string;
+  redactedSender?: string;
+  eveSessionId?: string;
+  deliveryId?: string;
+  responseLength?: number;
+  errorCode?: string;
+  message?: string;
+}
+
+export type WhatsAppLogger = (event: WhatsAppLogEvent) => void;
+
 export interface EveSessionClient {
   createSession(options?: { clientContext?: unknown }): Promise<{ sessionId: string }>;
   sendMessageAndWait(options: {
@@ -103,6 +126,8 @@ export interface WhatsAppBridgeConfig {
   maxChunkLength?: number;
   /** Clock provider for deterministic testing. */
   now?: () => number;
+  /** Optional structured logger (never receives secrets or full phone numbers). */
+  logger?: WhatsAppLogger;
 }
 
 export type BridgeOutcomeStatus =
@@ -117,6 +142,7 @@ export type BridgeOutcomeStatus =
 
 export interface WhatsAppBridgeResult {
   status: BridgeOutcomeStatus;
+  correlationId?: string;
   normalizedSenderId?: string;
   eveSessionId?: string;
   outboundMessages: string[];

@@ -5,9 +5,18 @@ import type {
   ProcessedMessageStore,
   WhatsAppBridgeConfig,
   WhatsAppBridgeResult,
+  WhatsAppLogEvent,
+  WhatsAppLogger,
   WhatsAppSessionRecord,
   WhatsAppSessionStore,
 } from './types.ts';
+
+export function redactSenderId(normalizedSenderId?: string): string {
+  if (!normalizedSenderId || normalizedSenderId.length < 4) {
+    return '***';
+  }
+  return `***${normalizedSenderId.slice(-4)}`;
+}
 
 export const DEFAULT_SESSION_IDLE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (prototype default)
 export const DEFAULT_MAX_SESSIONS = 1_000;
@@ -212,9 +221,12 @@ export class WhatsAppBridge {
   private readonly rateLimitMaxMessages: number;
   private readonly rateLimitWindowMs: number;
   private readonly maxChunkLength: number;
+  private readonly maxRateLimitSenders: number;
   private readonly now: () => number;
+  private readonly logger?: WhatsAppLogger;
 
   private readonly senderQueues = new Map<string, Promise<void>>();
+  private readonly inFlightMessageIds = new Set<string>();
   private readonly rateLimitBuckets = new Map<string, number[]>();
 
   constructor(config: WhatsAppBridgeConfig) {
@@ -228,7 +240,20 @@ export class WhatsAppBridge {
     this.rateLimitMaxMessages = config.rateLimitMaxMessages ?? DEFAULT_RATE_LIMIT_MAX_MESSAGES;
     this.rateLimitWindowMs = config.rateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS;
     this.maxChunkLength = config.maxChunkLength ?? WHATSAPP_MAX_TEXT_LENGTH;
+    this.maxRateLimitSenders = Math.max(1, config.maxSessions ?? DEFAULT_MAX_SESSIONS);
     this.now = config.now ?? (() => Date.now());
+    this.logger = config.logger;
+  }
+
+  private emitLog(event: WhatsAppLogEvent): void {
+    this.logger?.({
+      ...event,
+      message: event.message ? sanitizeErrorText(event.message) : undefined,
+    });
+  }
+
+  getRateLimitBucketCount(): number {
+    return this.rateLimitBuckets.size;
   }
 
   async handleInboundMessage(message: InboundWhatsAppMessage): Promise<WhatsAppBridgeResult> {
@@ -242,9 +267,26 @@ export class WhatsAppBridge {
       };
     }
 
-    return this.enqueueForSender(normalizedSenderId, () =>
-      this.processForSender(normalizedSenderId, message)
-    );
+    if (message.messageId && typeof message.messageId === 'string') {
+      if (this.inFlightMessageIds.has(message.messageId)) {
+        return {
+          status: 'duplicate_ignored',
+          normalizedSenderId,
+          outboundMessages: [],
+        };
+      }
+      this.inFlightMessageIds.add(message.messageId);
+    }
+
+    try {
+      return await this.enqueueForSender(normalizedSenderId, () =>
+        this.processForSender(normalizedSenderId, message)
+      );
+    } finally {
+      if (message.messageId && typeof message.messageId === 'string') {
+        this.inFlightMessageIds.delete(message.messageId);
+      }
+    }
   }
 
   private enqueueForSender<T>(
@@ -266,16 +308,41 @@ export class WhatsAppBridge {
     return run;
   }
 
+  private pruneExpiredRateLimitBuckets(nowMs: number): void {
+    const cutoff = nowMs - this.rateLimitWindowMs;
+    for (const [sender, timestamps] of this.rateLimitBuckets.entries()) {
+      const active = timestamps.filter((ts) => ts > cutoff);
+      if (active.length === 0) {
+        this.rateLimitBuckets.delete(sender);
+      } else if (active.length !== timestamps.length) {
+        this.rateLimitBuckets.set(sender, active);
+      }
+    }
+  }
+
   private isRateLimited(normalizedSenderId: string, nowMs: number): boolean {
     const cutoff = nowMs - this.rateLimitWindowMs;
-    const recent = (this.rateLimitBuckets.get(normalizedSenderId) ?? []).filter(
-      (ts) => ts > cutoff
-    );
+    const existing = this.rateLimitBuckets.get(normalizedSenderId) ?? [];
+    const recent = existing.filter((ts) => ts > cutoff);
+
     if (recent.length >= this.rateLimitMaxMessages) {
+      this.rateLimitBuckets.delete(normalizedSenderId);
       this.rateLimitBuckets.set(normalizedSenderId, recent);
       return true;
     }
+
+    if (!this.rateLimitBuckets.has(normalizedSenderId) && this.rateLimitBuckets.size >= this.maxRateLimitSenders) {
+      this.pruneExpiredRateLimitBuckets(nowMs);
+      if (this.rateLimitBuckets.size >= this.maxRateLimitSenders) {
+        const oldestKey = this.rateLimitBuckets.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.rateLimitBuckets.delete(oldestKey);
+        }
+      }
+    }
+
     recent.push(nowMs);
+    this.rateLimitBuckets.delete(normalizedSenderId);
     this.rateLimitBuckets.set(normalizedSenderId, recent);
     return false;
   }
@@ -285,6 +352,11 @@ export class WhatsAppBridge {
     message: InboundWhatsAppMessage
   ): Promise<WhatsAppBridgeResult> {
     const nowMs = message.receivedAtMs ?? this.now();
+    const correlationId =
+      typeof message.messageId === 'string' && message.messageId.trim().length > 0
+        ? `msg-${message.messageId.trim().slice(0, 12)}`
+        : `msg-${nowMs}`;
+    const redactedSender = redactSenderId(normalizedSenderId);
 
     if (!message.messageId || typeof message.messageId !== 'string') {
       return {
@@ -306,8 +378,6 @@ export class WhatsAppBridge {
       };
     }
 
-    await this.processedMessageStore.add(message.messageId, nowMs);
-
     if (this.isRateLimited(normalizedSenderId, nowMs)) {
       return {
         status: 'rate_limited',
@@ -320,6 +390,7 @@ export class WhatsAppBridge {
     }
 
     if (message.kind !== 'text') {
+      await this.processedMessageStore.add(message.messageId, nowMs);
       return {
         status: 'unsupported_media',
         normalizedSenderId,
@@ -329,6 +400,7 @@ export class WhatsAppBridge {
 
     const text = (message.text ?? '').trim();
     if (!text) {
+      await this.processedMessageStore.add(message.messageId, nowMs);
       return {
         status: 'empty_message',
         normalizedSenderId,
@@ -340,6 +412,7 @@ export class WhatsAppBridge {
 
     if (RESET_COMMANDS.has(text.toLowerCase())) {
       await this.sessionStore.delete(normalizedSenderId);
+      await this.processedMessageStore.add(message.messageId, nowMs);
       return {
         status: 'session_reset',
         normalizedSenderId,
@@ -351,6 +424,12 @@ export class WhatsAppBridge {
     }
 
     try {
+      this.emitLog({
+        stage: 'inbound_accepted',
+        correlationId,
+        redactedSender,
+      });
+
       // Never trust message.untrustedSessionId; always resolve from our isolated store.
       let sessionRecord = await this.sessionStore.get(normalizedSenderId);
       if (
@@ -370,7 +449,27 @@ export class WhatsAppBridge {
           lastActivityAtMs: nowMs,
         };
         await this.sessionStore.set(sessionRecord);
+        this.emitLog({
+          stage: 'eve_session_created',
+          correlationId,
+          redactedSender,
+          eveSessionId: sessionRecord.eveSessionId,
+        });
       }
+
+      this.emitLog({
+        stage: 'session_mapped',
+        correlationId,
+        redactedSender,
+        eveSessionId: sessionRecord.eveSessionId,
+      });
+
+      this.emitLog({
+        stage: 'eve_turn_submitted',
+        correlationId,
+        redactedSender,
+        eveSessionId: sessionRecord.eveSessionId,
+      });
 
       const turn = await this.eveClient.sendMessageAndWait({
         sessionId: sessionRecord.eveSessionId,
@@ -384,19 +483,52 @@ export class WhatsAppBridge {
       });
 
       if (turn.status === 'failed' || turn.status === 'refused') {
+        if (turn.status === 'refused') {
+          await this.processedMessageStore.add(message.messageId, nowMs);
+        }
+        const errCode = turn.errorCode ?? 'TURN_FAILED';
+        const safeErr = sanitizeErrorText(turn.errorMessage ?? 'Advisor turn failed.');
+        this.emitLog({
+          stage: 'eve_stream_failed',
+          correlationId,
+          redactedSender,
+          eveSessionId: sessionRecord.eveSessionId,
+          deliveryId: turn.deliveryId,
+          errorCode: errCode,
+          message: safeErr,
+        });
         return {
           status: 'error',
+          correlationId,
           normalizedSenderId,
           eveSessionId: sessionRecord.eveSessionId,
           outboundMessages: [
             'Sorry, I could not complete your request right now. Please try again in a moment.',
           ],
-          errorCode: turn.errorCode ?? 'TURN_FAILED',
-          safeError: sanitizeErrorText(turn.errorMessage ?? 'Advisor turn failed.'),
+          errorCode: errCode,
+          safeError: safeErr,
         };
       }
 
+      this.emitLog({
+        stage: 'eve_stream_completed',
+        correlationId,
+        redactedSender,
+        eveSessionId: sessionRecord.eveSessionId,
+        deliveryId: turn.deliveryId,
+      });
+
+      await this.processedMessageStore.add(message.messageId, nowMs);
+
       const formatted = formatForWhatsApp(turn.replyText);
+      this.emitLog({
+        stage: 'response_extracted',
+        correlationId,
+        redactedSender,
+        eveSessionId: sessionRecord.eveSessionId,
+        responseLength: formatted.length,
+      });
+
       const chunks = chunkWhatsAppMessage(
         formatted || 'I received your message, but could not generate a reply. Please try rephrasing.',
         this.maxChunkLength
@@ -404,19 +536,32 @@ export class WhatsAppBridge {
 
       return {
         status: 'replied',
+        correlationId,
         normalizedSenderId,
         eveSessionId: sessionRecord.eveSessionId,
         outboundMessages: chunks,
       };
     } catch (error) {
+      if (error instanceof EveClientError && !error.retryable) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+      }
       const code = error instanceof EveClientError ? error.code : 'BRIDGE_ERROR';
       const safeMessage =
         error instanceof Error
           ? sanitizeErrorText(error.message)
           : 'Unexpected error communicating with advisor.';
 
+      this.emitLog({
+        stage: 'bridge_error',
+        correlationId,
+        redactedSender,
+        errorCode: code,
+        message: safeMessage,
+      });
+
       return {
         status: 'error',
+        correlationId,
         normalizedSenderId,
         outboundMessages: [
           'Sorry, the advisor is temporarily unavailable. Please try again shortly.',
