@@ -38,7 +38,10 @@ export type WeatherVariableName =
   | "windGustKmh"
   | "windDirectionDeg"
   | "cloudCoverPct"
-  | "solarRadiationWm2";
+  | "solarRadiationWm2"
+  | "et0Mm"
+  | "hourlyEt0Mm"
+  | "dailyEt0Mm";
 
 export interface WeatherSourceMetadata {
   provider: WeatherProviderId;
@@ -81,6 +84,8 @@ export interface HourlyForecastPoint {
   windDirectionDeg: number | null;
   cloudCoverPct: number | null;
   solarRadiationWm2: number | null;
+  /** FAO-56 reference evapotranspiration (mm), or null if unavailable. */
+  et0Mm?: number | null;
 }
 
 export interface DailyForecastSummary {
@@ -100,6 +105,8 @@ export interface DailyForecastSummary {
   windDirectionDeg: number | null;
   cloudCoverPct: number | null;
   solarRadiationWm2: number | null;
+  /** FAO-56 reference evapotranspiration (mm), or null if unavailable. */
+  et0Mm?: number | null;
 }
 
 export interface WeatherForecast {

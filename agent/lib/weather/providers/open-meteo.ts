@@ -57,6 +57,7 @@ const CURRENT_VARIABLES = [
   "relative_humidity_2m",
   "precipitation",
   "wind_speed_10m",
+  "wind_gusts_10m",
   "wind_direction_10m",
 ] as const;
 
@@ -66,7 +67,9 @@ const HOURLY_VARIABLES = [
   "precipitation_probability",
   "precipitation",
   "wind_speed_10m",
+  "wind_gusts_10m",
   "wind_direction_10m",
+  "et0_fao_evapotranspiration",
 ] as const;
 
 const DAILY_VARIABLES = [
@@ -76,6 +79,7 @@ const DAILY_VARIABLES = [
   "precipitation_probability_max",
   "wind_speed_10m_max",
   "wind_gusts_10m_max",
+  "et0_fao_evapotranspiration",
 ] as const;
 
 export type OpenMeteoErrorCode =
@@ -106,7 +110,14 @@ export interface OpenMeteoError {
 }
 
 export type OpenMeteoFetchResult =
-  | { ok: true; bundle: NormalizedWeatherBundle; diagnostics: OpenMeteoDiagnostics }
+  | {
+      ok: true;
+      bundle: NormalizedWeatherBundle;
+      diagnostics: OpenMeteoDiagnostics;
+      hourlyExtended: HourlyForecastPoint[];
+      /** Model/forecast-derived previous hour when past_hours=1 is returned; never a field observation. */
+      previousHourForecastDerived: HourlyForecastPoint | null;
+    }
   | { ok: false; error: OpenMeteoError };
 
 export interface OpenMeteoClientOptions {
@@ -133,6 +144,7 @@ const OpenMeteoSuccessSchema = z.object({
     relative_humidity_2m: z.string(),
     precipitation: z.string(),
     wind_speed_10m: z.string(),
+    wind_gusts_10m: z.string().optional(),
     wind_direction_10m: z.string(),
   }),
   current: z.object({
@@ -141,6 +153,7 @@ const OpenMeteoSuccessSchema = z.object({
     relative_humidity_2m: z.number().finite().nullable(),
     precipitation: z.number().finite().nullable(),
     wind_speed_10m: z.number().finite().nullable(),
+    wind_gusts_10m: z.number().finite().nullable().optional(),
     wind_direction_10m: z.number().finite().nullable(),
   }),
   hourly_units: z.object({
@@ -150,7 +163,9 @@ const OpenMeteoSuccessSchema = z.object({
     precipitation_probability: z.string(),
     precipitation: z.string(),
     wind_speed_10m: z.string(),
+    wind_gusts_10m: z.string().optional(),
     wind_direction_10m: z.string(),
+    et0_fao_evapotranspiration: z.string().optional(),
   }),
   hourly: z.object({
     time: z.array(z.number().finite().int()),
@@ -159,7 +174,9 @@ const OpenMeteoSuccessSchema = z.object({
     precipitation_probability: nullableNumberArray,
     precipitation: nullableNumberArray,
     wind_speed_10m: nullableNumberArray,
+    wind_gusts_10m: nullableNumberArray.optional(),
     wind_direction_10m: nullableNumberArray,
+    et0_fao_evapotranspiration: nullableNumberArray.optional(),
   }),
   daily_units: z.object({
     time: z.string(),
@@ -169,6 +186,7 @@ const OpenMeteoSuccessSchema = z.object({
     precipitation_probability_max: z.string(),
     wind_speed_10m_max: z.string(),
     wind_gusts_10m_max: z.string(),
+    et0_fao_evapotranspiration: z.string().optional(),
   }),
   daily: z.object({
     time: z.array(z.number().finite().int()),
@@ -178,6 +196,7 @@ const OpenMeteoSuccessSchema = z.object({
     precipitation_probability_max: nullableNumberArray,
     wind_speed_10m_max: nullableNumberArray,
     wind_gusts_10m_max: nullableNumberArray,
+    et0_fao_evapotranspiration: nullableNumberArray.optional(),
   }),
 });
 
@@ -310,15 +329,19 @@ function validateResponseUnitsAndLengths(
     currentPrecip: PrecipitationUnit;
     currentHumidity: PercentageUnit;
     currentWind: WindSpeedUnit;
+    currentWindGust: WindSpeedUnit | null;
     hourlyTemp: TemperatureUnit;
     hourlyPrecip: PrecipitationUnit;
     hourlyHumidity: PercentageUnit;
     hourlyProb: PercentageUnit;
     hourlyWind: WindSpeedUnit;
+    hourlyWindGust: WindSpeedUnit | null;
+    hourlyEt0: PrecipitationUnit | null;
     dailyTemp: TemperatureUnit;
     dailyPrecip: PrecipitationUnit;
     dailyProb: PercentageUnit;
     dailyWind: WindSpeedUnit;
+    dailyEt0: PrecipitationUnit | null;
   };
 } | { ok: false; reason: string } {
   if (!isValidIanaTimezone(payload.timezone)) {
@@ -386,9 +409,52 @@ function validateResponseUnitsAndLengths(
     payload.hourly.precipitation_probability.length !== hourlyLen ||
     payload.hourly.precipitation.length !== hourlyLen ||
     payload.hourly.wind_speed_10m.length !== hourlyLen ||
-    payload.hourly.wind_direction_10m.length !== hourlyLen
+    payload.hourly.wind_direction_10m.length !== hourlyLen ||
+    (payload.hourly.wind_gusts_10m !== undefined &&
+      payload.hourly.wind_gusts_10m.length !== hourlyLen) ||
+    (payload.hourly.et0_fao_evapotranspiration !== undefined &&
+      payload.hourly.et0_fao_evapotranspiration.length !== hourlyLen)
   ) {
     return { ok: false, reason: "Hourly arrays are empty or have unequal lengths." };
+  }
+
+  let currentWindGust: WindSpeedUnit | null = null;
+  if (payload.current_units.wind_gusts_10m !== undefined) {
+    currentWindGust = mapWindSpeedUnit(payload.current_units.wind_gusts_10m);
+    if (!currentWindGust) {
+      return {
+        ok: false,
+        reason: `Unsupported current wind gust unit: ${payload.current_units.wind_gusts_10m}`,
+      };
+    }
+  } else if (payload.current.wind_gusts_10m !== undefined) {
+    currentWindGust = currentWind;
+  }
+
+  let hourlyWindGust: WindSpeedUnit | null = null;
+  if (payload.hourly_units.wind_gusts_10m !== undefined) {
+    hourlyWindGust = mapWindSpeedUnit(payload.hourly_units.wind_gusts_10m);
+    if (!hourlyWindGust) {
+      return {
+        ok: false,
+        reason: `Unsupported hourly wind gust unit: ${payload.hourly_units.wind_gusts_10m}`,
+      };
+    }
+  } else if (payload.hourly.wind_gusts_10m !== undefined) {
+    hourlyWindGust = hourlyWind;
+  }
+
+  let hourlyEt0: PrecipitationUnit | null = null;
+  if (payload.hourly_units.et0_fao_evapotranspiration !== undefined) {
+    hourlyEt0 = mapPrecipitationUnit(payload.hourly_units.et0_fao_evapotranspiration);
+    if (!hourlyEt0) {
+      return {
+        ok: false,
+        reason: `Unsupported hourly ET0 unit: ${payload.hourly_units.et0_fao_evapotranspiration}`,
+      };
+    }
+  } else if (payload.hourly.et0_fao_evapotranspiration !== undefined) {
+    hourlyEt0 = hourlyPrecip;
   }
 
   const dailyLen = payload.daily.time.length;
@@ -400,9 +466,24 @@ function validateResponseUnitsAndLengths(
     payload.daily.precipitation_sum.length !== dailyLen ||
     payload.daily.precipitation_probability_max.length !== dailyLen ||
     payload.daily.wind_speed_10m_max.length !== dailyLen ||
-    payload.daily.wind_gusts_10m_max.length !== dailyLen
+    payload.daily.wind_gusts_10m_max.length !== dailyLen ||
+    (payload.daily.et0_fao_evapotranspiration !== undefined &&
+      payload.daily.et0_fao_evapotranspiration.length !== dailyLen)
   ) {
     return { ok: false, reason: "Daily arrays are empty, exceed 7 days, or have unequal lengths." };
+  }
+
+  let dailyEt0: PrecipitationUnit | null = null;
+  if (payload.daily_units.et0_fao_evapotranspiration !== undefined) {
+    dailyEt0 = mapPrecipitationUnit(payload.daily_units.et0_fao_evapotranspiration);
+    if (!dailyEt0) {
+      return {
+        ok: false,
+        reason: `Unsupported daily ET0 unit: ${payload.daily_units.et0_fao_evapotranspiration}`,
+      };
+    }
+  } else if (payload.daily.et0_fao_evapotranspiration !== undefined) {
+    dailyEt0 = dailyPrecip;
   }
 
   return {
@@ -412,15 +493,19 @@ function validateResponseUnitsAndLengths(
       currentPrecip,
       currentHumidity,
       currentWind,
+      currentWindGust,
       hourlyTemp,
       hourlyPrecip,
       hourlyHumidity,
       hourlyProb,
       hourlyWind,
+      hourlyWindGust,
+      hourlyEt0,
       dailyTemp,
       dailyPrecip,
       dailyProb,
       dailyWind,
+      dailyEt0,
     },
   };
 }
@@ -432,6 +517,7 @@ function buildRequestUrl(location: FarmLocation): string {
     timezone: "auto",
     timeformat: "unixtime",
     forecast_days: String(FORECAST_DAYS),
+    past_hours: "1",
     temperature_unit: "celsius",
     wind_speed_unit: "kmh",
     precipitation_unit: "mm",
@@ -634,18 +720,25 @@ export async function fetchOpenMeteoWeather(
   const issuedAt = payload.current.time * 1000 <= now.getTime() ? observedAt : retrievedAt;
 
   const obsAvailable: WeatherVariableName[] = [];
-  const obsMissing: WeatherVariableName[] = ["windGustKmh", "cloudCoverPct", "solarRadiationWm2"];
+  const obsMissing: WeatherVariableName[] = ["cloudCoverPct", "solarRadiationWm2"];
 
   const obsTemp = normalizeTemperatureC(payload.current.temperature_2m, units.currentTemp);
   const obsRain = normalizeRainfallMm(payload.current.precipitation, units.currentPrecip);
   const obsHum = normalizePercentage(payload.current.relative_humidity_2m, units.currentHumidity);
   const obsWind = normalizeWindSpeedKmh(payload.current.wind_speed_10m, units.currentWind);
+  const obsGust =
+    payload.current.wind_gusts_10m !== undefined &&
+    payload.current.wind_gusts_10m !== null &&
+    units.currentWindGust !== null
+      ? normalizeWindSpeedKmh(payload.current.wind_gusts_10m, units.currentWindGust)
+      : null;
   const obsDir = normalizeWindDirectionDeg(payload.current.wind_direction_10m);
 
   (obsTemp !== null ? obsAvailable : obsMissing).push("temperatureC");
   (obsRain !== null ? obsAvailable : obsMissing).push("rainfallMm");
   (obsHum !== null ? obsAvailable : obsMissing).push("relativeHumidityPct");
   (obsWind !== null ? obsAvailable : obsMissing).push("windSpeedKmh");
+  (obsGust !== null ? obsAvailable : obsMissing).push("windGustKmh");
   (obsDir !== null ? obsAvailable : obsMissing).push("windDirectionDeg");
 
   const obsSource: WeatherSourceMetadata = {
@@ -668,23 +761,54 @@ export async function fetchOpenMeteoWeather(
     rainfallMm: obsRain,
     relativeHumidityPct: obsHum,
     windSpeedKmh: obsWind,
-    windGustKmh: null,
+    windGustKmh: obsGust,
     windDirectionDeg: obsDir,
     observedAt,
     source: obsSource,
   };
 
-  // Select up to 24 hourly points starting from the current observation hour
+  // Build extended hourly points from current observation hour across retrieved horizon,
+  // while keeping NormalizedWeatherBundle.forecast.hourly24h capped at MAX_HOURLY_POINTS (24).
   const startIdx = payload.hourly.time.findIndex((t) => t >= payload.current.time);
   const effectiveStart = startIdx >= 0 ? startIdx : 0;
-  const hourlySliceEnd = Math.min(
-    payload.hourly.time.length,
-    effectiveStart + MAX_HOURLY_POINTS,
-  );
 
-  const hourly24h: HourlyForecastPoint[] = [];
-  for (let i = effectiveStart; i < hourlySliceEnd; i++) {
-    hourly24h.push({
+  let previousHourForecastDerived: HourlyForecastPoint | null = null;
+  if (effectiveStart > 0) {
+    const prevIdx = effectiveStart - 1;
+    const rawPrevGust = payload.hourly.wind_gusts_10m?.[prevIdx] ?? null;
+    const rawPrevEt0 = payload.hourly.et0_fao_evapotranspiration?.[prevIdx] ?? null;
+    previousHourForecastDerived = {
+      validAt: formatUnixInTimezone(payload.hourly.time[prevIdx], tz).iso,
+      temperatureC: normalizeTemperatureC(payload.hourly.temperature_2m[prevIdx], units.hourlyTemp),
+      precipitationMm: normalizeRainfallMm(payload.hourly.precipitation[prevIdx], units.hourlyPrecip),
+      precipitationProbabilityPct: normalizePercentage(
+        payload.hourly.precipitation_probability[prevIdx],
+        units.hourlyProb,
+      ),
+      relativeHumidityPct: normalizePercentage(
+        payload.hourly.relative_humidity_2m[prevIdx],
+        units.hourlyHumidity,
+      ),
+      windSpeedKmh: normalizeWindSpeedKmh(payload.hourly.wind_speed_10m[prevIdx], units.hourlyWind),
+      windGustKmh:
+        rawPrevGust !== null && units.hourlyWindGust !== null
+          ? normalizeWindSpeedKmh(rawPrevGust, units.hourlyWindGust)
+          : null,
+      windDirectionDeg: normalizeWindDirectionDeg(payload.hourly.wind_direction_10m[prevIdx]),
+      cloudCoverPct: null,
+      solarRadiationWm2: null,
+      et0Mm:
+        rawPrevEt0 !== null && units.hourlyEt0 !== null
+          ? normalizeRainfallMm(rawPrevEt0, units.hourlyEt0)
+          : null,
+    };
+  }
+
+  const hourlyExtended: HourlyForecastPoint[] = [];
+  for (let i = effectiveStart; i < payload.hourly.time.length; i++) {
+    const rawGust = payload.hourly.wind_gusts_10m?.[i] ?? null;
+    const rawHourlyEt0 = payload.hourly.et0_fao_evapotranspiration?.[i] ?? null;
+    hourlyExtended.push({
       validAt: formatUnixInTimezone(payload.hourly.time[i], tz).iso,
       temperatureC: normalizeTemperatureC(payload.hourly.temperature_2m[i], units.hourlyTemp),
       precipitationMm: normalizeRainfallMm(payload.hourly.precipitation[i], units.hourlyPrecip),
@@ -697,12 +821,21 @@ export async function fetchOpenMeteoWeather(
         units.hourlyHumidity,
       ),
       windSpeedKmh: normalizeWindSpeedKmh(payload.hourly.wind_speed_10m[i], units.hourlyWind),
-      windGustKmh: null,
+      windGustKmh:
+        rawGust !== null && units.hourlyWindGust !== null
+          ? normalizeWindSpeedKmh(rawGust, units.hourlyWindGust)
+          : null,
       windDirectionDeg: normalizeWindDirectionDeg(payload.hourly.wind_direction_10m[i]),
       cloudCoverPct: null,
       solarRadiationWm2: null,
+      et0Mm:
+        rawHourlyEt0 !== null && units.hourlyEt0 !== null
+          ? normalizeRainfallMm(rawHourlyEt0, units.hourlyEt0)
+          : null,
     });
   }
+
+  const hourly24h = hourlyExtended.slice(0, MAX_HOURLY_POINTS);
 
   const daily7d: DailyForecastSummary[] = [];
   for (let i = 0; i < payload.daily.time.length; i++) {
@@ -711,6 +844,7 @@ export async function fetchOpenMeteoWeather(
       i + 1 < payload.daily.time.length ? payload.daily.time[i + 1] : startUnix + 86_400;
     const startFmt = formatUnixInTimezone(startUnix, tz);
     const endFmt = formatUnixInTimezone(endUnix, tz);
+    const rawDailyEt0 = payload.daily.et0_fao_evapotranspiration?.[i] ?? null;
 
     daily7d.push({
       date: startFmt.date,
@@ -729,11 +863,22 @@ export async function fetchOpenMeteoWeather(
       windDirectionDeg: null,
       cloudCoverPct: null,
       solarRadiationWm2: null,
+      et0Mm:
+        rawDailyEt0 !== null && units.dailyEt0 !== null
+          ? normalizeRainfallMm(rawDailyEt0, units.dailyEt0)
+          : null,
     });
   }
 
   const forecastValidFrom = daily7d[0].validFrom;
   const forecastValidTo = daily7d[daily7d.length - 1].validTo;
+
+  const hasHourlyEt0 =
+    payload.hourly.et0_fao_evapotranspiration !== undefined &&
+    hourly24h.some((h) => h.et0Mm !== null);
+  const hasDailyEt0 =
+    payload.daily.et0_fao_evapotranspiration !== undefined &&
+    daily7d.some((d) => d.et0Mm !== null);
 
   const forecastMissing: WeatherVariableName[] = ["cloudCoverPct", "solarRadiationWm2"];
   const forecastAvailable: WeatherVariableName[] = [
@@ -747,6 +892,21 @@ export async function fetchOpenMeteoWeather(
     "windGustKmh",
     "windDirectionDeg",
   ];
+  if (hasHourlyEt0) {
+    forecastAvailable.push("hourlyEt0Mm");
+  } else {
+    forecastMissing.push("hourlyEt0Mm");
+  }
+  if (hasDailyEt0) {
+    forecastAvailable.push("dailyEt0Mm");
+  } else {
+    forecastMissing.push("dailyEt0Mm");
+  }
+  if (hasHourlyEt0 || hasDailyEt0) {
+    forecastAvailable.push("et0Mm");
+  } else {
+    forecastMissing.push("et0Mm");
+  }
 
   const forecastSource: WeatherSourceMetadata = {
     provider: "open-meteo",
@@ -819,5 +979,7 @@ export async function fetchOpenMeteoWeather(
     ok: true,
     bundle: bundleValidation.value,
     diagnostics,
+    hourlyExtended,
+    previousHourForecastDerived,
   };
 }

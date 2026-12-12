@@ -10,6 +10,10 @@ const DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
 const DEFAULT_GROQ_CONTEXT_TOKENS = 131_072;
 
+const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const DEFAULT_OPENROUTER_MODEL = "google/gemma-4-31b-it:free";
+const DEFAULT_OPENROUTER_CONTEXT_TOKENS = 262_144;
+
 const DEFAULT_HF_BASE_URL = "https://router.huggingface.co/v1";
 const DEFAULT_HF_MODEL = "Qwen/Qwen2.5-72B-Instruct";
 const DEFAULT_HF_CONTEXT_TOKENS = 32_768;
@@ -55,16 +59,18 @@ function parseContextWindowTokens(
   return parsed;
 }
 
-type ProviderKind = "groq" | "huggingface" | "ollama" | "gemini";
+type ProviderKind = "groq" | "openrouter" | "huggingface" | "ollama" | "gemini";
 
 function resolveProviderKind(): ProviderKind {
   const explicit = process.env.MODEL_PROVIDER?.trim().toLowerCase();
   if (explicit === "groq") return "groq";
+  if (explicit === "openrouter") return "openrouter";
   if (explicit === "huggingface" || explicit === "hf") return "huggingface";
   if (explicit === "gemini") return "gemini";
   if (explicit === "ollama") return "ollama";
 
   if ((process.env.GROQ_API_KEY ?? "").trim()) return "groq";
+  if ((process.env.OPENROUTER_API_KEY ?? "").trim()) return "openrouter";
   if ((process.env.HF_TOKEN ?? process.env.HUGGINGFACE_API_KEY ?? "").trim()) {
     return "huggingface";
   }
@@ -76,31 +82,38 @@ const providerKind = resolveProviderKind();
 export const ACTIVE_MODEL_ID =
   providerKind === "groq"
     ? parseModelId(process.env.GROQ_MODEL, DEFAULT_GROQ_MODEL)
-    : providerKind === "huggingface"
-      ? parseModelId(process.env.HF_MODEL, DEFAULT_HF_MODEL)
-      : providerKind === "gemini"
-        ? parseModelId(process.env.GEMINI_MODEL, DEFAULT_GEMINI_MODEL)
-        : parseModelId(process.env.OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL);
+    : providerKind === "openrouter"
+      ? parseModelId(process.env.OPENROUTER_MODEL, DEFAULT_OPENROUTER_MODEL)
+      : providerKind === "huggingface"
+        ? parseModelId(process.env.HF_MODEL, DEFAULT_HF_MODEL)
+        : providerKind === "gemini"
+          ? parseModelId(process.env.GEMINI_MODEL, DEFAULT_GEMINI_MODEL)
+          : parseModelId(process.env.OLLAMA_MODEL, DEFAULT_OLLAMA_MODEL);
 
 export const MODEL_CONTEXT_WINDOW_TOKENS =
   providerKind === "groq"
     ? parseContextWindowTokens(
-        process.env.MODEL_CONTEXT_WINDOW_TOKENS,
-        DEFAULT_GROQ_CONTEXT_TOKENS,
-      )
-    : providerKind === "huggingface"
+      process.env.MODEL_CONTEXT_WINDOW_TOKENS,
+      DEFAULT_GROQ_CONTEXT_TOKENS,
+    )
+    : providerKind === "openrouter"
       ? parseContextWindowTokens(
+        process.env.MODEL_CONTEXT_WINDOW_TOKENS,
+        DEFAULT_OPENROUTER_CONTEXT_TOKENS,
+      )
+      : providerKind === "huggingface"
+        ? parseContextWindowTokens(
           process.env.MODEL_CONTEXT_WINDOW_TOKENS,
           DEFAULT_HF_CONTEXT_TOKENS,
         )
-      : providerKind === "gemini"
-        ? parseContextWindowTokens(
+        : providerKind === "gemini"
+          ? parseContextWindowTokens(
             process.env.MODEL_CONTEXT_WINDOW_TOKENS,
             DEFAULT_GEMINI_CONTEXT_TOKENS,
           )
-        : parseContextWindowTokens(
+          : parseContextWindowTokens(
             process.env.OLLAMA_CONTEXT_LENGTH ??
-              process.env.MODEL_CONTEXT_WINDOW_TOKENS,
+            process.env.MODEL_CONTEXT_WINDOW_TOKENS,
             DEFAULT_OLLAMA_CONTEXT_TOKENS,
           );
 
@@ -144,6 +157,19 @@ function createAgentModel(): EveLanguageModel {
     return groqProvider(ACTIVE_MODEL_ID);
   }
 
+  if (providerKind === "openrouter") {
+    const openRouterProvider = createOpenAICompatible({
+      name: "openrouter",
+      baseURL: parseHttpUrl(
+        process.env.OPENROUTER_BASE_URL ?? DEFAULT_OPENROUTER_BASE_URL,
+        "OPENROUTER_BASE_URL",
+      ),
+      apiKey: (process.env.OPENROUTER_API_KEY ?? "").trim(),
+      includeUsage: true,
+    });
+    return openRouterProvider(ACTIVE_MODEL_ID);
+  }
+
   if (providerKind === "huggingface") {
     const apiKey = (
       process.env.HF_TOKEN ??
@@ -184,6 +210,6 @@ function createAgentModel(): EveLanguageModel {
 
 /**
  * Active language model for Farmer Morning Advisor.
- * Priority: explicit `MODEL_PROVIDER` -> `GROQ_API_KEY` -> `HF_TOKEN` -> local Ollama.
+ * Priority: explicit `MODEL_PROVIDER` -> `GROQ_API_KEY` -> `OPENROUTER_API_KEY` -> `HF_TOKEN` -> local Ollama.
  */
 export const agentModel: EveLanguageModel = createAgentModel();

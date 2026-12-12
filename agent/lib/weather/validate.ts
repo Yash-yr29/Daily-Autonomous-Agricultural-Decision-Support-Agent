@@ -128,6 +128,21 @@ function validateNullableRainfall(
   }
 }
 
+function validateNullableEt0(
+  value: number | null | undefined,
+  field: string,
+  errors: ValidationIssue[],
+): void {
+  if (value === null || value === undefined) return;
+  if (!Number.isFinite(value) || value < 0) {
+    pushError(
+      errors,
+      field,
+      `ET0 cannot be negative or non-finite (received ${String(value)}).`,
+    );
+  }
+}
+
 function validateNullableTemperature(
   value: number | null,
   field: string,
@@ -443,6 +458,7 @@ function validateHourlyPoint(
       `Solar radiation cannot be negative (received ${String(point.solarRadiationWm2)}).`,
     );
   }
+  validateNullableEt0(point.et0Mm, `${prefix}.et0Mm`, errors);
 
   return validMs;
 }
@@ -517,6 +533,7 @@ function validateDailySummary(
       `Solar radiation cannot be negative (received ${String(day.solarRadiationWm2)}).`,
     );
   }
+  validateNullableEt0(day.et0Mm, `${prefix}.et0Mm`, errors);
 
   return fromMs;
 }
