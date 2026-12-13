@@ -27,11 +27,11 @@
 | 21 | Advice outcome tracking | **IMPLEMENTED** | `agent/lib/context/manager.ts`, `manage_farmer_context.ts` | Capped at 50 records per farmer | P2 |
 | 22 | Error handling & reliability | **IMPLEMENTED** | `agent/lib/whatsapp/eve-client.ts` (`INCOMPLETE_STREAM` reconnects) | Free OpenRouter models can still hit daily rate limits | P0 |
 | 23 | Eve framework feature fit | **IMPLEMENTED** | `agent/agent.ts`, `agent/channels/eve.ts`, 16 tools | Strong fit without over-engineering | P2 |
-| 24 | Testing & safety evaluations | **IMPLEMENTED** | `tests/` (285/285 offline), `evals/` | Live LLM evals not run automatically | P1 |
+| 24 | Testing & safety evaluations | **IMPLEMENTED** | `tests/` (301/301 offline), `evals/` | Live LLM evals not run automatically | P1 |
 | 25 | Ease of running & understanding | **IMPLEMENTED** | `README.md`, `ARCHITECTURE.md`, `package.json` | Requires `.env` setup for live keys | P0 |
 
 ### Challenge Extensions Status
-- **Photo-based crop/pest assessment:** **NOT IMPLEMENTED** (`baileys-client.ts` detects `imageMessage` and returns `unsupported_media`).
+- **Photo-based crop/pest assessment:** **IMPLEMENTED** (`baileys-client.ts` extracts `imageMessage`, `bridge.ts` validates magic bytes & size, and `eve-client.ts` forwards image parts to Eve vision with cautious visual-observation rules).
 - **Additional crops/farmers without code changes:** **PARTIALLY IMPLEMENTED** (multi-farmer works via `whatsapp:<hmac>` without code changes; crops are constrained to Tomato, Onion, Wheat, Rice/Paddy).
 - **Proactive weather alerts / Evening check:** **NOT IMPLEMENTED** (only 06:00 IST `MorningAdvisorScheduler` exists).
 
@@ -42,12 +42,12 @@
 ### A. Strongest Aspects
 - **Deterministic safety guardrails:** Location-independent post-spray PHI guard, explicit root-zone checks before recommending irrigation, and zero fabricated weather/price data.
 - **Real WhatsApp + Voice pipeline:** End-to-end Baileys + Groq Whisper + HMAC-isolated Eve sessions.
-- **285/285 offline tests** with zero TypeScript or Eve discovery errors.
+- **301/301 offline tests** with zero TypeScript or Eve discovery errors.
 
 ### B. Critical Gaps
 1. **OpenRouter `:free` quota/rate limits** during live demo can cause `MODEL_CALL_FAILED`.
 2. **Scheduler → Baileys JID wiring** is not connected for unattended 06:00 IST push delivery.
-3. **Photo assessment** is not implemented.
+3. **WhatsApp GPS & Prompt-Injection Guardrail** are implemented (`locationMessage`/`liveLocationMessage` pins + `detectPromptInjection` firewall in `bridge.ts`).
 
 ### C. Missing Judge-Facing Proof
 - Captured live WhatsApp screenshots/transcripts of Test Cases 1–4 and a Marathi/Hindi voice note.
@@ -55,4 +55,4 @@
 ### D. Prioritized Next Steps
 - **P0:** Verify `.env` has `OPENROUTER_API_KEY`, `WHATSAPP_IDENTITY_HMAC_SECRET`, `WHATSAPP_BRIDGE_AUTH_SECRET`, and `GROQ_API_KEY`, and run one controlled live smoke test before packaging the `.zip` (excluding `node_modules`, `.eve`, `.output`, `.env`, `.env.local`).
 - **P1:** Capture 1–2 live demo screenshots/logs for judges.
-- **P2:** Optional—wire `MorningAdvisorScheduler` to a JID store or add crop photo assessment.
+- **P2:** Optional—wire `MorningAdvisorScheduler` to a persistent JID store.
