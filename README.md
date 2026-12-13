@@ -91,4 +91,4 @@ npm install
 
 - **Offline verified:** `npm test` runs **285/285** deterministic offline tests across 30 suites (mocked weather, mandi, STT, and Baileys sockets).
 - **Live boundaries not verified in CI:** Live OpenRouter LLM calls, live Groq Whisper transcription, live Open-Meteo/data.gov.in responses, and live Baileys WhatsApp Web sessions require manual runtime testing.
-- **Known limitations:** `InMemoryMorningDeliveryLog` is in-memory (lost on restart); `MorningAdvisorScheduler` is not wired directly to Baileys JIDs; crop photo assessment is not yet implemented.
+- **Known limitations:** `InMemoryMorningDeliveryLog` is in-memory (lost on restart); `MorningAdvisorScheduler` is not wired directly to Baileys JIDs.
