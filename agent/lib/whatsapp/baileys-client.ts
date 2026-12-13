@@ -1,5 +1,12 @@
+import { downloadMediaMessage, type WAMessage } from '@whiskeysockets/baileys';
 import { sanitizeErrorText } from './eve-client.ts';
-import type { InboundWhatsAppMessage, WhatsAppMessageKind } from './types.ts';
+import type {
+  InboundAudioMetadata,
+  InboundImageMetadata,
+  InboundLocationMetadata,
+  InboundWhatsAppMessage,
+  WhatsAppMessageKind,
+} from './types.ts';
 
 export class BaileysClientError extends Error {
   readonly code: string;
@@ -80,9 +87,29 @@ function unwrapMessageContainer(rawMessage: Record<string, unknown>): Record<str
   return current;
 }
 
+function extractBaileysByteLength(rawLen: unknown): number | undefined {
+  if (typeof rawLen === 'number') {
+    return rawLen;
+  }
+  if (typeof rawLen === 'string') {
+    const parsed = Number(rawLen);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  if (rawLen && typeof (rawLen as { toNumber?: unknown }).toNumber === 'function') {
+    return (rawLen as { toNumber: () => number }).toNumber();
+  }
+  return undefined;
+}
+
 export function extractBaileysMessageContent(
   rawMessage: Record<string, unknown>
-): { kind: WhatsAppMessageKind; text?: string } {
+): {
+  kind: WhatsAppMessageKind;
+  text?: string;
+  audio?: InboundAudioMetadata;
+  image?: InboundImageMetadata;
+  location?: InboundLocationMetadata;
+} {
   const msg = unwrapMessageContainer(rawMessage);
 
   if (typeof msg.conversation === 'string') {
@@ -94,12 +121,81 @@ export function extractBaileysMessageContent(
     return { kind: 'text', text: extended.text };
   }
 
-  if (msg.imageMessage) return { kind: 'image' };
-  if (msg.audioMessage) return { kind: 'audio' };
+  if (msg.imageMessage) {
+    const imageMsg = msg.imageMessage as {
+      mimetype?: unknown;
+      fileLength?: unknown;
+      caption?: unknown;
+    };
+    const mimeType = typeof imageMsg.mimetype === 'string' ? imageMsg.mimetype : undefined;
+    const byteLength = extractBaileysByteLength(imageMsg.fileLength);
+    const caption = typeof imageMsg.caption === 'string' ? imageMsg.caption : undefined;
+    return {
+      kind: 'image',
+      ...(caption !== undefined ? { text: caption } : {}),
+      image: {
+        mimeType,
+        byteLength,
+      },
+    };
+  }
+  if (msg.audioMessage) {
+    const audioMsg = msg.audioMessage as {
+      mimetype?: unknown;
+      fileLength?: unknown;
+      seconds?: unknown;
+    };
+    const mimeType = typeof audioMsg.mimetype === 'string' ? audioMsg.mimetype : undefined;
+    const byteLength = extractBaileysByteLength(audioMsg.fileLength);
+    const durationSeconds =
+      typeof audioMsg.seconds === 'number' ? audioMsg.seconds : undefined;
+    return {
+      kind: 'audio',
+      audio: {
+        mimeType,
+        byteLength,
+        durationSeconds,
+      },
+    };
+  }
   if (msg.videoMessage) return { kind: 'video' };
   if (msg.documentMessage || msg.documentWithCaptionMessage) return { kind: 'document' };
   if (msg.stickerMessage) return { kind: 'sticker' };
-  if (msg.locationMessage || msg.liveLocationMessage) return { kind: 'location' };
+  if (msg.locationMessage || msg.liveLocationMessage) {
+    const isLive = Boolean(msg.liveLocationMessage);
+    const locMsg = (msg.locationMessage ?? msg.liveLocationMessage) as {
+      degreesLatitude?: unknown;
+      degreesLongitude?: unknown;
+      name?: unknown;
+      address?: unknown;
+      caption?: unknown;
+    };
+    const latitude =
+      typeof locMsg.degreesLatitude === 'number' && Number.isFinite(locMsg.degreesLatitude)
+        ? locMsg.degreesLatitude
+        : undefined;
+    const longitude =
+      typeof locMsg.degreesLongitude === 'number' && Number.isFinite(locMsg.degreesLongitude)
+        ? locMsg.degreesLongitude
+        : undefined;
+    const name = typeof locMsg.name === 'string' && locMsg.name.trim() ? locMsg.name.trim() : undefined;
+    const address =
+      typeof locMsg.address === 'string' && locMsg.address.trim() ? locMsg.address.trim() : undefined;
+    const caption =
+      typeof locMsg.caption === 'string' && locMsg.caption.trim() ? locMsg.caption.trim() : undefined;
+
+    return {
+      kind: 'location',
+      ...(caption !== undefined ? { text: caption } : {}),
+      location: {
+        latitude,
+        longitude,
+        ...(name !== undefined ? { name } : {}),
+        ...(address !== undefined ? { address } : {}),
+        isLive,
+      },
+    };
+  }
 
   return { kind: 'unknown' };
 }
@@ -124,7 +220,22 @@ function parseTimestampMs(raw: BaileysRawMessageLike['messageTimestamp']): numbe
  * Filters and normalizes Baileys `messages.upsert` events into M4.1 bridge inputs.
  * Ignores non-`notify` events (history sync), `fromMe`, groups, and broadcasts.
  */
-export function parseMessagesUpsert(event: BaileysUpsertEventLike): ParsedBaileysInbound[] {
+async function defaultBaileysDownloadMedia(raw: BaileysRawMessageLike): Promise<Uint8Array> {
+  const buf = await downloadMediaMessage(
+    raw as unknown as WAMessage,
+    'buffer',
+    {}
+  );
+  return buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+}
+
+export function parseMessagesUpsert(
+  event: BaileysUpsertEventLike,
+  options?: {
+    downloadAudio?: (raw: BaileysRawMessageLike) => Promise<Uint8Array>;
+    downloadImage?: (raw: BaileysRawMessageLike) => Promise<Uint8Array>;
+  }
+): ParsedBaileysInbound[] {
   if (event.type !== 'notify' || !Array.isArray(event.messages)) {
     return [];
   }
@@ -144,8 +255,10 @@ export function parseMessagesUpsert(event: BaileysUpsertEventLike): ParsedBailey
       continue;
     }
 
-    const { kind, text } = extractBaileysMessageContent(raw.message);
+    const { kind, text, audio, image, location } = extractBaileysMessageContent(raw.message);
     const receivedAtMs = parseTimestampMs(raw.messageTimestamp);
+    const downloadAudioFn = options?.downloadAudio ?? defaultBaileysDownloadMedia;
+    const downloadImageFn = options?.downloadImage ?? defaultBaileysDownloadMedia;
 
     parsed.push({
       remoteJid,
@@ -154,6 +267,23 @@ export function parseMessagesUpsert(event: BaileysUpsertEventLike): ParsedBailey
         senderId: remoteJid,
         kind,
         text,
+        ...(audio
+          ? {
+              audio: {
+                ...audio,
+                downloadAudio: () => downloadAudioFn(raw),
+              },
+            }
+          : {}),
+        ...(image
+          ? {
+              image: {
+                ...image,
+                downloadImage: () => downloadImageFn(raw),
+              },
+            }
+          : {}),
+        ...(location ? { location } : {}),
         receivedAtMs,
       },
     });

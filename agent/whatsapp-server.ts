@@ -2,6 +2,7 @@ import { createServer, type Server } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { WhatsAppBridge } from './lib/whatsapp/bridge.ts';
+import { GroqSpeechToTextProvider } from './lib/whatsapp/groq-stt.ts';
 import type { WhatsAppLogger } from './lib/whatsapp/types.ts';
 import { sanitizeBaileysErrorText } from './lib/whatsapp/baileys-client.ts';
 import {
@@ -94,7 +95,10 @@ export async function startWhatsAppServer(
     fetchImpl: deps.fetchImpl,
   });
 
-  const bridge = new WhatsAppBridge({ eveClient, logger: deps.logger });
+  const sttProvider = process.env.GROQ_API_KEY?.trim()
+    ? new GroqSpeechToTextProvider()
+    : undefined;
+  const bridge = new WhatsAppBridge({ eveClient, sttProvider, logger: deps.logger });
 
   const connection = new BaileysConnectionManager({
     bridge,

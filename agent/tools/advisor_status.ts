@@ -19,6 +19,7 @@ const outputSchema = z.object({
       weather: z.string(),
       markets: z.string(),
       soilSensors: z.string(),
+      harvestCalendar: z.string().optional(),
     })
     .optional(),
   error: z.string().optional(),
@@ -50,6 +51,7 @@ export async function executeAdvisorStatus(
               weather: "open-meteo_configured (reachability_unverified)",
               markets: marketsStatus,
               soilSensors: "not_connected",
+              harvestCalendar: "maharashtra_bihar_estimated",
             },
           }
         : {}),

@@ -8,6 +8,7 @@ const DEFAULT_OLLAMA_CONTEXT_TOKENS = 64_000;
 
 const DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
+const DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 const DEFAULT_GROQ_CONTEXT_TOKENS = 131_072;
 
 const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
@@ -117,30 +118,95 @@ export const MODEL_CONTEXT_WINDOW_TOKENS =
             DEFAULT_OLLAMA_CONTEXT_TOKENS,
           );
 
-// Groq rejects `reasoning_content` on assistant messages in subsequent turns.
-const groqFetch: typeof fetch = async (url, init) => {
-  if (typeof init?.body === "string") {
-    try {
-      const parsed = JSON.parse(init.body) as {
-        messages?: Array<Record<string, unknown>>;
-      };
-      if (Array.isArray(parsed.messages)) {
-        for (const msg of parsed.messages) {
-          if (msg && typeof msg === "object" && "reasoning_content" in msg) {
-            delete msg.reasoning_content;
-          }
-        }
-        return globalThis.fetch(url, {
-          ...init,
-          body: JSON.stringify(parsed),
-        });
+export function hasImageUrlInMessages(
+  messages: ReadonlyArray<Record<string, unknown>>,
+): boolean {
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object" || !Array.isArray(msg.content)) {
+      continue;
+    }
+    for (const part of msg.content) {
+      if (
+        part &&
+        typeof part === "object" &&
+        ((part as { type?: unknown }).type === "image_url" ||
+          (part as { type?: unknown }).type === "image")
+      ) {
+        return true;
       }
-    } catch {
-      // Fall through if body is not JSON
     }
   }
-  return globalThis.fetch(url, init);
-};
+  return false;
+}
+
+export function prepareProviderRequestBody(
+  rawBody: string,
+  options: {
+    stripReasoningContent?: boolean;
+    visionModelId?: string;
+  },
+): string {
+  try {
+    const parsed = JSON.parse(rawBody) as {
+      model?: unknown;
+      messages?: Array<Record<string, unknown>>;
+    };
+    if (!Array.isArray(parsed.messages)) {
+      return rawBody;
+    }
+
+    let modified = false;
+    if (options.stripReasoningContent) {
+      for (const msg of parsed.messages) {
+        if (msg && typeof msg === "object" && "reasoning_content" in msg) {
+          delete msg.reasoning_content;
+          modified = true;
+        }
+      }
+    }
+
+    if (options.visionModelId && hasImageUrlInMessages(parsed.messages)) {
+      parsed.model = options.visionModelId;
+      modified = true;
+    }
+
+    return modified ? JSON.stringify(parsed) : rawBody;
+  } catch {
+    return rawBody;
+  }
+}
+
+function createProviderFetch(options: {
+  stripReasoningContent?: boolean;
+  resolveVisionModel?: () => string | undefined;
+}): typeof fetch {
+  return async (url, init) => {
+    if (typeof init?.body === "string") {
+      const updatedBody = prepareProviderRequestBody(init.body, {
+        stripReasoningContent: options.stripReasoningContent,
+        visionModelId: options.resolveVisionModel?.(),
+      });
+      if (updatedBody !== init.body) {
+        return globalThis.fetch(url, {
+          ...init,
+          body: updatedBody,
+        });
+      }
+    }
+    return globalThis.fetch(url, init);
+  };
+}
+
+// Groq rejects `reasoning_content` on assistant messages in subsequent turns, and routes images to a vision-capable model.
+const groqFetch = createProviderFetch({
+  stripReasoningContent: true,
+  resolveVisionModel: () =>
+    process.env.GROQ_VISION_MODEL?.trim() || DEFAULT_GROQ_VISION_MODEL,
+});
+
+const openRouterFetch = createProviderFetch({
+  resolveVisionModel: () => process.env.OPENROUTER_VISION_MODEL?.trim() || undefined,
+});
 
 function createAgentModel(): EveLanguageModel {
   if (providerKind === "groq") {
@@ -165,6 +231,7 @@ function createAgentModel(): EveLanguageModel {
         "OPENROUTER_BASE_URL",
       ),
       apiKey: (process.env.OPENROUTER_API_KEY ?? "").trim(),
+      fetch: openRouterFetch,
       includeUsage: true,
     });
     return openRouterProvider(ACTIVE_MODEL_ID);

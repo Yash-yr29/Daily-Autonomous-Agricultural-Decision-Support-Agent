@@ -471,11 +471,13 @@ export function schedulePesticideApplication(
   if (farmerRainEval.disagreementText) {
     forecastDisagreements.push(farmerRainEval.disagreementText);
   }
-  for (const rep of input.externalWeatherReports ?? []) {
-    if (rep.rainExpected === true) {
-      forecastDisagreements.push(
-        `External source "${rep.sourceName}" (${rep.sourceType}) expects rain: ${rep.summary}`,
-      );
+  if (input.weatherBrief && input.hourlyForecast.length > 0) {
+    for (const rep of input.externalWeatherReports ?? []) {
+      if (rep.rainExpected === true) {
+        forecastDisagreements.push(
+          `External source "${rep.sourceName}" (${rep.sourceType}) expects rain: ${rep.summary}`,
+        );
+      }
     }
   }
 
@@ -713,7 +715,7 @@ export function schedulePesticideApplication(
       reasons: [
         !input.weatherBrief || input.hourlyForecast.length === 0
           ? "No hourly forecast records are available for the confirmed farm location."
-          : `Weather forecast quality is ${input.weatherBrief.dataQuality.status} (freshness: ${freshness}).`,
+          : "Hourly weather forecast is stale or insufficient.",
       ],
       earliestSuitableApplicationIso: null,
       recommendedApplicationDate: null,

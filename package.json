@@ -12,7 +12,7 @@
     "eval:live": "eve eval --tag live --strict",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/**/*.test.ts",
-    "whatsapp:dev": "node agent/whatsapp-server.ts"
+    "whatsapp:dev": "node --env-file=.env agent/whatsapp-server.ts"
   },
   "keywords": [],
   "author": "",

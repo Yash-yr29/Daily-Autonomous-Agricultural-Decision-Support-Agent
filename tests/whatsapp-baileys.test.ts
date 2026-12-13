@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+
+process.env.WHATSAPP_IDENTITY_HMAC_SECRET ??= 'test-whatsapp-hmac-secret';
 import { DisconnectReason } from '@whiskeysockets/baileys';
 
 import {
@@ -163,8 +165,8 @@ describe('Baileys WhatsApp Integration (M4.2)', () => {
       type: 'notify',
       messages: [
         {
-          key: { id: 'img-1', remoteJid: '919876543210@s.whatsapp.net', fromMe: false },
-          message: { imageMessage: { mimetype: 'image/jpeg' } },
+          key: { id: 'vid-1', remoteJid: '919876543210@s.whatsapp.net', fromMe: false },
+          message: { videoMessage: { mimetype: 'video/mp4' } },
         },
         {
           key: { id: 'aud-1', remoteJid: '919876543210@s.whatsapp.net', fromMe: false },
@@ -177,7 +179,7 @@ describe('Baileys WhatsApp Integration (M4.2)', () => {
     await manager.stop();
 
     assert.equal(mockSock.sentMessages.length, 2);
-    assert.match(mockSock.sentMessages[0]!.text, /only read text messages/i);
+    assert.match(mockSock.sentMessages[0]!.text, /video messages/i);
     assert.match(mockSock.sentMessages[1]!.text, /voice or audio/i);
   });
 
@@ -458,5 +460,106 @@ describe('Baileys WhatsApp Integration (M4.2)', () => {
     assert.ok(logs.every((l) => !JSON.stringify(l).includes('919876543210')));
 
     await manager.stop();
+  });
+
+  it('11. M7.9.2.2: extracts audioMessage metadata, invokes injected downloadAudio, and routes through WhatsAppBridge + STT', async () => {
+    const parsed = parseMessagesUpsert(
+      {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'aud-1', remoteJid: '919876543210@s.whatsapp.net', fromMe: false },
+            message: {
+              audioMessage: {
+                mimetype: 'audio/ogg; codecs=opus',
+                fileLength: 1024,
+                seconds: 12,
+                ptt: true,
+              },
+            },
+          },
+        ],
+      },
+      { downloadAudio: async () => new Uint8Array([1, 2, 3, 4]) }
+    );
+
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0]!.inbound.kind, 'audio');
+    assert.equal(parsed[0]!.inbound.audio?.mimeType, 'audio/ogg; codecs=opus');
+    assert.equal(parsed[0]!.inbound.audio?.byteLength, 1024);
+    assert.equal(parsed[0]!.inbound.audio?.durationSeconds, 12);
+
+    const bridge = new WhatsAppBridge({
+      identityHmacSecret: 'm7922-secret',
+      sttProvider: {
+        async transcribe() {
+          return { ok: true, language: 'mr', transcript: 'कांदा पिकावर फवारणी कधी करावी?' };
+        },
+      },
+      eveClient: {
+        async createSession() {
+          return { sessionId: 's-baileys-aud' };
+        },
+        async sendMessageAndWait({ sessionId, message }) {
+          return { sessionId, status: 'handled', replyText: `Echo: ${message}` };
+        },
+      },
+    });
+
+    const res = await bridge.handleInboundMessage(parsed[0]!.inbound);
+    assert.equal(res.status, 'replied');
+    assert.ok(res.outboundMessages[0]?.includes('[Voice note language: mr]'));
+  });
+
+  it('12. extracts imageMessage metadata + caption, downloads bytes via downloadImage, and forwards file part to Eve', async () => {
+    const validJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    const parsed = parseMessagesUpsert(
+      {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'img-12', remoteJid: '919876543210@s.whatsapp.net', fromMe: false },
+            message: {
+              imageMessage: {
+                mimetype: 'image/jpeg',
+                fileLength: { toNumber: () => validJpeg.byteLength },
+                caption: 'Tomato leaf spots observed today',
+              },
+            },
+          },
+        ],
+      },
+      { downloadImage: async () => validJpeg }
+    );
+
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0]!.inbound.kind, 'image');
+    assert.equal(parsed[0]!.inbound.text, 'Tomato leaf spots observed today');
+    assert.equal(parsed[0]!.inbound.image?.mimeType, 'image/jpeg');
+    assert.equal(parsed[0]!.inbound.image?.byteLength, validJpeg.byteLength);
+
+    let capturedAttachmentCount = 0;
+    let capturedMediaType = '';
+    let capturedMessage = '';
+    const bridge = new WhatsAppBridge({
+      identityHmacSecret: 'img-test-secret',
+      eveClient: {
+        async createSession() {
+          return { sessionId: 's-baileys-img' };
+        },
+        async sendMessageAndWait({ sessionId, message, attachments }) {
+          capturedMessage = message;
+          capturedAttachmentCount = attachments?.length ?? 0;
+          capturedMediaType = attachments?.[0]?.mediaType ?? '';
+          return { sessionId, status: 'handled', replyText: 'Observed yellow-brown spots carefully.' };
+        },
+      },
+    });
+
+    const res = await bridge.handleInboundMessage(parsed[0]!.inbound);
+    assert.equal(res.status, 'replied');
+    assert.equal(capturedAttachmentCount, 1);
+    assert.equal(capturedMediaType, 'image/jpeg');
+    assert.match(capturedMessage, /Tomato leaf spots observed today/i);
   });
 });

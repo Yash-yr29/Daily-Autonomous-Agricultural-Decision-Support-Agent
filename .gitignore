@@ -4,3 +4,4 @@ node_modules
 .eve/
 .output/
 .baileys_auth/
+.farmer_context/

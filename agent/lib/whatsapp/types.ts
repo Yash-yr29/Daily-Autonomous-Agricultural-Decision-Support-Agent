@@ -16,6 +16,41 @@ export type WhatsAppMessageKind =
   | 'location'
   | 'unknown';
 
+export type VoiceNoteLanguage = 'hi' | 'mr' | 'en' | 'unknown';
+
+export interface InboundAudioMetadata {
+  mimeType?: string;
+  byteLength?: number;
+  durationSeconds?: number;
+  downloadAudio?: () => Promise<Uint8Array>;
+}
+
+export interface InboundImageMetadata {
+  mimeType?: string;
+  byteLength?: number;
+  downloadImage?: () => Promise<Uint8Array>;
+}
+
+export interface InboundLocationMetadata {
+  latitude?: number;
+  longitude?: number;
+  name?: string;
+  address?: string;
+  isLive?: boolean;
+}
+
+export interface SpeechToTextResult {
+  ok: boolean;
+  transcript?: string;
+  language?: VoiceNoteLanguage;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface SpeechToTextProvider {
+  transcribe(input: { audioBytes: Uint8Array; mimeType: string }): Promise<SpeechToTextResult>;
+}
+
 export interface InboundWhatsAppMessage {
   /** Provider-assigned unique message ID used for idempotency / deduplication. */
   messageId: string;
@@ -25,6 +60,12 @@ export interface InboundWhatsAppMessage {
   kind: WhatsAppMessageKind;
   /** Text body when `kind === 'text'`, or caption if any. */
   text?: string;
+  /** Optional audio metadata & in-memory downloader when `kind === 'audio'`. */
+  audio?: InboundAudioMetadata;
+  /** Optional image metadata & in-memory downloader when `kind === 'image'`. */
+  image?: InboundImageMetadata;
+  /** Optional GPS pin metadata when `kind === 'location'`. */
+  location?: InboundLocationMetadata;
   /** Unix epoch milliseconds when the message was received or created. */
   receivedAtMs?: number;
   /**
@@ -61,6 +102,8 @@ export interface EveClientConfig {
   timeoutMs?: number;
   /** Optional custom fetch implementation (primarily for offline testing). */
   fetchImpl?: typeof fetch;
+  /** Optional shared secret for authenticating the local WhatsApp bridge. */
+  bridgeAuthSecret?: string;
   /** Optional static headers (never logged or exposed in errors). */
   headers?: Record<string, string>;
 }
@@ -97,17 +140,53 @@ export interface WhatsAppLogEvent {
 
 export type WhatsAppLogger = (event: WhatsAppLogEvent) => void;
 
+export interface ForwardedPrincipalContext {
+  authenticator: string;
+  principalType: string;
+  principalId: string;
+  attributes: Record<string, string | string[]>;
+  issuer?: string;
+  subject?: string;
+}
+
+export interface ForwardedPrincipalPayload {
+  current: ForwardedPrincipalContext;
+  initiator?: ForwardedPrincipalContext;
+}
+
+export interface EveMessageTextPart {
+  type: 'text';
+  text: string;
+}
+
+export interface EveMessageFilePart {
+  type: 'file';
+  mediaType: string;
+  filename?: string;
+  data: string;
+}
+
+export type EveMessagePart = EveMessageTextPart | EveMessageFilePart;
+
 export interface EveSessionClient {
-  createSession(options?: { clientContext?: unknown }): Promise<{ sessionId: string }>;
+  createSession(options?: {
+    clientContext?: unknown;
+    forwardedPrincipal?: ForwardedPrincipalPayload;
+  }): Promise<{ sessionId: string }>;
   sendMessageAndWait(options: {
     sessionId: string;
     message: string;
+    attachments?: readonly EveMessageFilePart[];
     idempotencyKey?: string;
   }): Promise<EveTurnResult>;
 }
 
 export interface WhatsAppBridgeConfig {
   eveClient: EveSessionClient;
+  /** Dedicated HMAC-SHA256 secret for pseudonymous WhatsApp farmer principals. */
+  identityHmacSecret?: string;
+  /** Optional injectable Speech-to-Text provider for voice notes. */
+  sttProvider?: SpeechToTextProvider;
   sessionStore?: WhatsAppSessionStore;
   processedMessageStore?: ProcessedMessageStore;
   /** Idle session expiry in milliseconds. Defaults to 6 hours (21,600,000 ms). */

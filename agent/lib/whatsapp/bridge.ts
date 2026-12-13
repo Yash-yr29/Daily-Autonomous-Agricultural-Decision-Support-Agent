@@ -1,8 +1,12 @@
+import { createHmac } from 'node:crypto';
 import { EveClientError, sanitizeErrorText } from './eve-client.ts';
 import type {
+  EveMessageFilePart,
   EveSessionClient,
+  ForwardedPrincipalPayload,
   InboundWhatsAppMessage,
   ProcessedMessageStore,
+  SpeechToTextProvider,
   WhatsAppBridgeConfig,
   WhatsAppBridgeResult,
   WhatsAppLogEvent,
@@ -10,6 +14,140 @@ import type {
   WhatsAppSessionRecord,
   WhatsAppSessionStore,
 } from './types.ts';
+
+const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
+const MAX_AUDIO_DURATION_SECONDS = 120;
+export const MAX_IMAGE_BYTES = 3 * 1024 * 1024; // Matches Eve sandbox inline image limit (3 MiB)
+
+const IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+export function normalizeImageMimeType(rawMime?: string): string {
+  const base = rawMime?.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (base === 'image/jpg') return 'image/jpeg';
+  return base;
+}
+
+export function detectImageMimeType(bytes: Uint8Array): string | null {
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (bytes.byteLength >= 6) {
+    const header6 = String.fromCharCode(...bytes.subarray(0, 6));
+    if (header6 === 'GIF87a' || header6 === 'GIF89a') {
+      return 'image/gif';
+    }
+  }
+  if (bytes.byteLength >= 12) {
+    const riff = String.fromCharCode(...bytes.subarray(0, 4));
+    const webp = String.fromCharCode(...bytes.subarray(8, 12));
+    if (riff === 'RIFF' && webp === 'WEBP') {
+      return 'image/webp';
+    }
+  }
+  return null;
+}
+
+export function validateImageMetadata(image: {
+  mimeType?: string;
+  byteLength?: number;
+}): { ok: true; mimeType: string } | { ok: false; errorCode: string; userMessage: string } {
+  const mime = normalizeImageMimeType(image.mimeType);
+  if (!(mime in IMAGE_EXTENSIONS)) {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_IMAGE_MIME',
+      userMessage:
+        'Please send a standard JPEG, PNG, or WebP photo so I can inspect it.',
+    };
+  }
+  if (
+    typeof image.byteLength === 'number' &&
+    (!Number.isFinite(image.byteLength) ||
+      image.byteLength <= 0 ||
+      image.byteLength > MAX_IMAGE_BYTES)
+  ) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_IMAGE_SIZE',
+      userMessage:
+        'Your photo is empty or too large (max 3 MB). Please send a smaller photo or describe it in text.',
+    };
+  }
+  return { ok: true, mimeType: mime };
+}
+
+export function validateAudioMetadata(audio: {
+  mimeType?: string;
+  byteLength?: number;
+  durationSeconds?: number;
+}): { ok: true; mimeType: string } | { ok: false; errorCode: string; userMessage: string } {
+  const mime = audio.mimeType?.trim().toLowerCase() ?? '';
+  if (!mime.startsWith('audio/ogg')) {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_AUDIO_MIME',
+      userMessage: 'Please send a standard WhatsApp voice note (OGG/Opus) or a text message.',
+    };
+  }
+  if (
+    typeof audio.byteLength === 'number' &&
+    (!Number.isFinite(audio.byteLength) || audio.byteLength <= 0 || audio.byteLength > MAX_AUDIO_BYTES)
+  ) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_AUDIO_SIZE',
+      userMessage: 'Your voice note is empty or too large (max 10 MB). Please send a shorter voice note.',
+    };
+  }
+  if (
+    typeof audio.durationSeconds === 'number' &&
+    (!Number.isFinite(audio.durationSeconds) ||
+      audio.durationSeconds <= 0 ||
+      audio.durationSeconds > MAX_AUDIO_DURATION_SECONDS)
+  ) {
+    return {
+      ok: false,
+      errorCode: 'AUDIO_TOO_LONG',
+      userMessage: 'Your voice note is longer than 2 minutes. Please send a shorter voice note.',
+    };
+  }
+  return { ok: true, mimeType: mime };
+}
+
+export function deriveWhatsAppFarmerPrincipal(
+  normalizedSenderId: string,
+  secret: string
+): ForwardedPrincipalPayload {
+  const principalId = createHmac('sha256', secret)
+    .update(normalizedSenderId, 'utf8')
+    .digest('hex');
+  return {
+    current: {
+      authenticator: 'whatsapp',
+      principalType: 'farmer',
+      principalId,
+      attributes: {},
+    },
+  };
+}
 
 export function redactSenderId(normalizedSenderId?: string): string {
   if (!normalizedSenderId || normalizedSenderId.length < 4) {
@@ -207,10 +345,35 @@ function unsupportedMediaReply(kind: InboundWhatsAppMessage['kind']): string {
         ? 'photos or images'
         : `${kind} messages`;
   return (
-    `I can currently only read text messages, not ${mediaLabel}. ` +
-    'Please type your question about weather, mandi prices, spray timing, or irrigation, ' +
-    'and I will be happy to help.'
+    `I can currently understand text messages, voice notes, crop/label photos, and WhatsApp location pins, not ${mediaLabel}. ` +
+    'Please type your question, share a photo, or send your location pin about weather, mandi prices, spray timing, harvest, or irrigation.'
   );
+}
+
+export function validateLocationPin(location?: {
+  latitude?: number;
+  longitude?: number;
+}): { ok: true; latitude: number; longitude: number } | { ok: false; errorCode: string; userMessage: string } {
+  const lat = location?.latitude;
+  const lon = location?.longitude;
+  if (
+    typeof lat !== 'number' ||
+    typeof lon !== 'number' ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    lat < -90 ||
+    lat > 90 ||
+    lon < -180 ||
+    lon > 180
+  ) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_LOCATION_PIN',
+      userMessage:
+        'Could not read valid GPS coordinates from that location pin. Please share the WhatsApp location pin again or type your village, district, and state.',
+    };
+  }
+  return { ok: true, latitude: lat, longitude: lon };
 }
 
 export class WhatsAppBridge {
@@ -224,6 +387,8 @@ export class WhatsAppBridge {
   private readonly maxRateLimitSenders: number;
   private readonly now: () => number;
   private readonly logger?: WhatsAppLogger;
+  private readonly identityHmacSecret: string;
+  private readonly sttProvider?: SpeechToTextProvider;
 
   private readonly senderQueues = new Map<string, Promise<void>>();
   private readonly inFlightMessageIds = new Set<string>();
@@ -243,6 +408,16 @@ export class WhatsAppBridge {
     this.maxRateLimitSenders = Math.max(1, config.maxSessions ?? DEFAULT_MAX_SESSIONS);
     this.now = config.now ?? (() => Date.now());
     this.logger = config.logger;
+    const secret = (
+      config.identityHmacSecret ??
+      process.env.WHATSAPP_IDENTITY_HMAC_SECRET ??
+      ''
+    ).trim();
+    if (!secret) {
+      throw new Error('WHATSAPP_IDENTITY_HMAC_SECRET is required for WhatsAppBridge.');
+    }
+    this.identityHmacSecret = secret;
+    this.sttProvider = config.sttProvider;
   }
 
   private emitLog(event: WhatsAppLogEvent): void {
@@ -389,7 +564,179 @@ export class WhatsAppBridge {
       };
     }
 
-    if (message.kind !== 'text') {
+    let effectiveText = message.text ?? '';
+    let attachments: EveMessageFilePart[] | undefined;
+
+    if (message.kind === 'audio' && this.sttProvider && message.audio) {
+      const metaCheck = validateAudioMetadata(message.audio);
+      if (!metaCheck.ok) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: [metaCheck.userMessage],
+          errorCode: metaCheck.errorCode,
+        };
+      }
+      if (!message.audio.downloadAudio) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: ['Unable to read that voice note. Please try again or send a text message.'],
+          errorCode: 'MISSING_AUDIO_DOWNLOADER',
+        };
+      }
+      let audioBytes: Uint8Array;
+      try {
+        audioBytes = await message.audio.downloadAudio();
+      } catch {
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: ['Could not download your voice note. Please try again.'],
+          errorCode: 'AUDIO_DOWNLOAD_FAILED',
+        };
+      }
+      if (!audioBytes || audioBytes.byteLength === 0 || audioBytes.byteLength > MAX_AUDIO_BYTES) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: ['Your voice note is empty or too large (max 10 MB). Please send a shorter voice note.'],
+          errorCode: 'INVALID_AUDIO_SIZE',
+        };
+      }
+      const sttResult = await this.sttProvider.transcribe({
+        audioBytes,
+        mimeType: metaCheck.mimeType,
+      });
+      if (!sttResult.ok || !sttResult.transcript?.trim()) {
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: [
+            'Sorry, I could not understand that voice note clearly. Please try again or send a text message.',
+          ],
+          errorCode: sttResult.errorCode ?? 'STT_FAILED',
+        };
+      }
+      const lang = sttResult.language ?? 'unknown';
+      effectiveText = `[Voice note language: ${lang}] ${sttResult.transcript.trim()}`;
+    } else if (message.kind === 'image') {
+      if (!message.image) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: [
+            'Unable to read that photo. Please resend it as a compressed JPEG/PNG photo or describe your question in text.',
+          ],
+          errorCode: 'MISSING_IMAGE_METADATA',
+        };
+      }
+      const imgMetaCheck = validateImageMetadata(message.image);
+      if (!imgMetaCheck.ok) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: [imgMetaCheck.userMessage],
+          errorCode: imgMetaCheck.errorCode,
+        };
+      }
+      if (!message.image.downloadImage) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: [
+            'Unable to download that photo right now. Please try sending it again.',
+          ],
+          errorCode: 'MISSING_IMAGE_DOWNLOADER',
+        };
+      }
+      let imageBytes: Uint8Array;
+      try {
+        imageBytes = await message.image.downloadImage();
+      } catch {
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: ['Could not download your photo. Please try again.'],
+          errorCode: 'IMAGE_DOWNLOAD_FAILED',
+        };
+      }
+      if (!imageBytes || imageBytes.byteLength === 0 || imageBytes.byteLength > MAX_IMAGE_BYTES) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: [
+            'Your photo is empty or too large (max 3 MB). Please send a smaller photo or describe it in text.',
+          ],
+          errorCode: 'INVALID_IMAGE_SIZE',
+        };
+      }
+      const detectedMime = detectImageMimeType(imageBytes);
+      if (!detectedMime || !(detectedMime in IMAGE_EXTENSIONS)) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: [
+            'The attached file is not a valid JPEG, PNG, or WebP photo. Please send a clear photo or type your question.',
+          ],
+          errorCode: 'INVALID_IMAGE_FORMAT',
+        };
+      }
+      const ext = IMAGE_EXTENSIONS[detectedMime] ?? 'jpg';
+      const base64 = Buffer.from(
+        imageBytes.buffer,
+        imageBytes.byteOffset,
+        imageBytes.byteLength
+      ).toString('base64');
+      attachments = [
+        {
+          type: 'file',
+          mediaType: detectedMime,
+          filename: `whatsapp-photo.${ext}`,
+          data: `data:${detectedMime};base64,${base64}`,
+        },
+      ];
+      const caption = (message.text ?? '').trim();
+      effectiveText = caption
+        ? `[Farmer sent a photo (${detectedMime}) with caption]: ${caption}`
+        : `[Farmer sent a photo (${detectedMime}) with no caption.] Please describe only what is clearly visible with appropriate uncertainty, and ask any essential follow-up question.`;
+    } else if (message.kind === 'location') {
+      const locCheck = validateLocationPin(message.location);
+      if (!locCheck.ok) {
+        await this.processedMessageStore.add(message.messageId, nowMs);
+        return {
+          status: 'error',
+          normalizedSenderId,
+          outboundMessages: [locCheck.userMessage],
+          errorCode: locCheck.errorCode,
+        };
+      }
+      const details: string[] = [
+        `latitude=${locCheck.latitude}`,
+        `longitude=${locCheck.longitude}`,
+      ];
+      if (message.location?.name) {
+        details.push(`name="${message.location.name}"`);
+      }
+      if (message.location?.address) {
+        details.push(`address="${message.location.address}"`);
+      }
+      if (message.location?.isLive) {
+        details.push('type=live_location');
+      }
+      const caption = (message.text ?? '').trim();
+      effectiveText = caption
+        ? `[Farmer shared WhatsApp GPS location pin (${details.join(', ')}) — unconfirmed farm location until farmer confirms] Note: ${caption}`
+        : `[Farmer shared WhatsApp GPS location pin (${details.join(', ')}) — unconfirmed farm location until farmer confirms]`;
+    } else if (message.kind !== 'text') {
       await this.processedMessageStore.add(message.messageId, nowMs);
       return {
         status: 'unsupported_media',
@@ -398,7 +745,7 @@ export class WhatsAppBridge {
       };
     }
 
-    const text = (message.text ?? '').trim();
+    const text = effectiveText.trim();
     if (!text) {
       await this.processedMessageStore.add(message.messageId, nowMs);
       return {
@@ -410,7 +757,7 @@ export class WhatsAppBridge {
       };
     }
 
-    if (RESET_COMMANDS.has(text.toLowerCase())) {
+    if (message.kind === 'text' && RESET_COMMANDS.has(text.toLowerCase())) {
       await this.sessionStore.delete(normalizedSenderId);
       await this.processedMessageStore.add(message.messageId, nowMs);
       return {
@@ -441,7 +788,11 @@ export class WhatsAppBridge {
       }
 
       if (!sessionRecord) {
-        const created = await this.eveClient.createSession();
+        const forwardedPrincipal = deriveWhatsAppFarmerPrincipal(
+          normalizedSenderId,
+          this.identityHmacSecret
+        );
+        const created = await this.eveClient.createSession({ forwardedPrincipal });
         sessionRecord = {
           normalizedSenderId,
           eveSessionId: created.sessionId,
@@ -474,6 +825,7 @@ export class WhatsAppBridge {
       const turn = await this.eveClient.sendMessageAndWait({
         sessionId: sessionRecord.eveSessionId,
         message: text,
+        ...(attachments ? { attachments } : {}),
         idempotencyKey: message.messageId,
       });
 

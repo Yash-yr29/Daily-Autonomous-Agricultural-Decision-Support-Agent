@@ -1,10 +1,19 @@
 import { createHash } from 'node:crypto';
-import type { EveClientConfig, EveSessionClient, EveTurnResult } from './types.ts';
+import type {
+  EveClientConfig,
+  EveMessageFilePart,
+  EveMessagePart,
+  EveSessionClient,
+  EveTurnResult,
+  ForwardedPrincipalPayload,
+} from './types.ts';
+
+const WHATSAPP_BRIDGE_AUTH_HEADER = 'x-whatsapp-bridge-auth';
 
 const DEFAULT_EVE_BASE_URL = 'http://127.0.0.1:3000';
-const DEFAULT_TIMEOUT_MS = 90_000;
+const DEFAULT_TIMEOUT_MS = 720_000; // 12 minutes (within 10-15 min range)
 const MAX_IDEMPOTENCY_KEY_LENGTH = 256;
-const MAX_LEASE_RECONNECTS = 2;
+const MAX_LEASE_RECONNECTS = 5;
 const MAX_SESSION_CURSORS = 1_000;
 
 export class EveClientError extends Error {
@@ -27,6 +36,7 @@ export class EveClientError extends Error {
  */
 export function sanitizeErrorText(input: string): string {
   return input
+    .replace(/data:[^;\s]+;base64,[a-zA-Z0-9+/=]+/gi, '[REDACTED_MEDIA_DATA]')
     .replace(/sk-or-[a-zA-Z0-9_-]+/gi, '[REDACTED_KEY]')
     .replace(/Bearer\s+[a-zA-Z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/https?:\/\/[^\s)]+/gi, '[REDACTED_URL]')
@@ -121,13 +131,21 @@ export class HttpEveSessionClient implements EveSessionClient {
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly headers: Record<string, string>;
+  private readonly hasBridgeAuthSecret: boolean;
   private readonly sessionCursors = new Map<string, number>();
 
   constructor(config: EveClientConfig = {}) {
     this.baseUrl = resolveBaseUrl(config.baseUrl);
     this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.headers = { ...(config.headers ?? {}) };
+    const bridgeSecret =
+      config.bridgeAuthSecret?.trim() ||
+      process.env.WHATSAPP_BRIDGE_AUTH_SECRET?.trim();
+    this.hasBridgeAuthSecret = Boolean(bridgeSecret);
+    this.headers = {
+      ...(bridgeSecret ? { [WHATSAPP_BRIDGE_AUTH_HEADER]: bridgeSecret } : {}),
+      ...(config.headers ?? {}),
+    };
   }
 
   getSessionCursor(sessionId: string): number {
@@ -146,8 +164,36 @@ export class HttpEveSessionClient implements EveSessionClient {
     this.sessionCursors.set(sessionId, cursor);
   }
 
-  async createSession(options?: { clientContext?: unknown }): Promise<{ sessionId: string }> {
-    const body = options?.clientContext !== undefined ? { clientContext: options.clientContext } : {};
+  async createSession(options?: {
+    clientContext?: unknown;
+    forwardedPrincipal?: ForwardedPrincipalPayload;
+  }): Promise<{ sessionId: string }> {
+    const body: Record<string, unknown> = {};
+    if (options?.clientContext !== undefined) {
+      body.clientContext = options.clientContext;
+    }
+    if (options?.forwardedPrincipal !== undefined) {
+      if (!this.hasBridgeAuthSecret) {
+        throw new EveClientError(
+          'MISSING_BRIDGE_AUTH_SECRET',
+          'WHATSAPP_BRIDGE_AUTH_SECRET is required to forward WhatsApp farmer principals.'
+        );
+      }
+      const current = options.forwardedPrincipal.current;
+      if (
+        !current ||
+        current.authenticator !== 'whatsapp' ||
+        current.principalType !== 'farmer' ||
+        typeof current.principalId !== 'string' ||
+        current.principalId.trim().length === 0
+      ) {
+        throw new EveClientError(
+          'INVALID_FORWARDED_PRINCIPAL',
+          'Forwarded principal must specify authenticator "whatsapp", principalType "farmer", and a non-empty principalId.'
+        );
+      }
+      body.forwardedPrincipal = options.forwardedPrincipal;
+    }
     const response = await this.fetchWithTimeout(`${this.baseUrl}/eve/v1/session`, {
       method: 'POST',
       headers: {
@@ -191,10 +237,34 @@ export class HttpEveSessionClient implements EveSessionClient {
   async sendMessageAndWait(options: {
     sessionId: string;
     message: string;
+    attachments?: readonly EveMessageFilePart[];
     idempotencyKey?: string;
   }): Promise<EveTurnResult> {
     const encodedId = encodeURIComponent(options.sessionId);
-    const body: Record<string, unknown> = { message: options.message };
+    let wireMessage: string | EveMessagePart[] = options.message;
+    if (options.attachments && options.attachments.length > 0) {
+      const parts: EveMessagePart[] = [];
+      if (options.message.trim().length > 0) {
+        parts.push({ type: 'text', text: options.message });
+      }
+      for (const att of options.attachments) {
+        parts.push({
+          type: 'file',
+          mediaType: att.mediaType,
+          ...(att.filename ? { filename: att.filename } : {}),
+          data: att.data,
+        });
+      }
+      if (parts.length > 64) {
+        throw new EveClientError(
+          'TOO_MANY_MESSAGE_PARTS',
+          'Message exceeds Eve maximum of 64 content parts.'
+        );
+      }
+      wireMessage = parts;
+    }
+
+    const body: Record<string, unknown> = { message: wireMessage };
     const normalizedKey = normalizeIdempotencyKey(options.idempotencyKey);
     if (normalizedKey) {
       body.idempotencyKey = normalizedKey;
@@ -258,9 +328,11 @@ export class HttpEveSessionClient implements EveSessionClient {
     let sessionError: { code?: string; message?: string } | undefined;
     let settled = false;
     let cursor = this.getSessionCursor(sessionId);
+    let lastEventType = 'none';
+    let reconnectCount = 0;
 
     try {
-      for (let attempt = 0; attempt <= MAX_LEASE_RECONNECTS && !settled; attempt += 1) {
+      for (let attempt = 0; attempt <= MAX_LEASE_RECONNECTS && !settled && !controller.signal.aborted; attempt += 1) {
         const streamUrl =
           cursor > 0
             ? `${this.baseUrl}/eve/v1/session/${encodedId}/stream?startIndex=${cursor}`
@@ -431,7 +503,18 @@ export class HttpEveSessionClient implements EveSessionClient {
         if (settled) {
           break;
         }
-        if (leaseEnded && attempt < MAX_LEASE_RECONNECTS) {
+        if (sessionError || (targetTurnId && turnErrors.has(targetTurnId))) {
+          break;
+        }
+        if (leaseEnded) {
+          lastEventType = 'stream.lease-ended';
+        } else if (streamEnded) {
+          lastEventType = 'stream.ended';
+        } else {
+          lastEventType = 'eof';
+        }
+        if (attempt < MAX_LEASE_RECONNECTS && !controller.signal.aborted) {
+          reconnectCount += 1;
           continue;
         }
         break;
@@ -440,7 +523,7 @@ export class HttpEveSessionClient implements EveSessionClient {
       if (!settled) {
         throw new EveClientError(
           'INCOMPLETE_STREAM',
-          'Eve session stream ended before the turn settled.',
+          `Eve session stream ended before the turn settled (lastEvent=${lastEventType}, reconnects=${reconnectCount}).`,
           undefined,
           true
         );
