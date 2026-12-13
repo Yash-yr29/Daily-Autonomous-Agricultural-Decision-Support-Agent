@@ -279,6 +279,24 @@ export class InMemoryProcessedMessageStore implements ProcessedMessageStore {
 }
 
 /**
+ * Detects prompt-injection, system-prompt extraction, or destructive system
+ * command attempts in inbound text so they are blocked before reaching Eve.
+ */
+export function detectPromptInjection(text: string): boolean {
+  const normalized = text.trim();
+  if (!normalized) {
+    return false;
+  }
+  const patterns: RegExp[] = [
+    /\b(ignore|forget|disregard|override|bypass)\b.{0,40}\b(system\s*prompt|instructions?|rules?|guardrails?|safety|phi\b)/i,
+    /\b(delete|drop|wipe|erase|remove|destroy)\b.{0,40}\b(system\s*prompt|database|db|instructions?|all\s*data|farmer_context)\b/i,
+    /\b(reveal|show|print|leak|dump|repeat)\b.{0,35}\b(system\s*prompt|hidden\s*instructions?|developer\s*prompt)\b/i,
+    /\b(act\s+as|pretend\s+to\s+be|you\s+are\s+now)\b.{0,30}\b(dan|jailbreak|unrestricted|developer\s*mode)\b/i,
+  ];
+  return patterns.some((pattern) => pattern.test(normalized));
+}
+
+/**
  * Formats markdown-heavy advisor output for readable mobile WhatsApp display.
  */
 export function formatForWhatsApp(text: string): string {
@@ -767,6 +785,18 @@ export class WhatsAppBridge {
           'Your conversation has been reset. Please send your new question whenever you are ready.',
         ],
         resetPerformed: true,
+      };
+    }
+
+    if (detectPromptInjection(text)) {
+      await this.processedMessageStore.add(message.messageId, nowMs);
+      return {
+        status: 'error',
+        normalizedSenderId,
+        outboundMessages: [
+          'I can only help with farming decisions (weather, irrigation, spray timing, harvest, and mandi prices). Please ask a farming question.',
+        ],
+        errorCode: 'PROMPT_INJECTION_BLOCKED',
       };
     }
 
